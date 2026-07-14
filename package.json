@@ -1,0 +1,38 @@
+{
+  "name": "lectra",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "author": "AkinciGorkem <AkinciGorkem@users.noreply.github.com>",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/AkinciGorkem/lectra.git"
+  },
+  "scripts": {
+    "dev": "vite dev",
+    "build": "vite build",
+    "check": "svelte-kit sync && svelte-check --tsconfig ./tsconfig.json",
+    "tauri": "tauri"
+  },
+  "dependencies": {
+    "@tauri-apps/api": "^2.13.0",
+    "@tauri-apps/plugin-global-shortcut": "^2.4.1",
+    "@tauri-apps/plugin-store": "^2.5.1",
+    "@tauri-apps/plugin-updater": "^2.14.1",
+    "lucide-svelte": "^1.0.1"
+  },
+  "devDependencies": {
+    "@sveltejs/adapter-static": "^4.0.1",
+    "@sveltejs/kit": "^3.5.3",
+    "@sveltejs/ts-content-mapper": "^0.2.1",
+    "@sveltejs/vite-plugin-svelte": "^7.3.3",
+    "@tailwindcss/vite": "^4.3.5",
+    "@tauri-apps/cli": "^2.13.1",
+    "svelte": "^5.61.1",
+    "svelte-check": "^4.8.1",
+    "tailwindcss": "^4.3.5",
+    "typescript": "^7.1.2",
+    "vite": "^8.4.4"
+  }
+}

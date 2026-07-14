@@ -1,0 +1,19 @@
+# Rust / Cargo / Tauri
+src-tauri/target/
+src-tauri/gen/schemas/
+**/*.rs.bk
+
+# Tauri sidecar binaries
+src-tauri/binaries/*.exe
+src-tauri/binaries/*.sha256
+
+# Node / pnpm / SvelteKit / Vite
+node_modules/
+build/
+.svelte-kit/
+.vite/
+
+# Windows / Logs
+Thumbs.db
+Desktop.ini
+*.log

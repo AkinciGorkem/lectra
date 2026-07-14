@@ -1,0 +1,24 @@
+[package]
+name = "lectra"
+version = "0.1.0"
+edition = "2021"
+authors = ["AkinciGorkem <AkinciGorkem@users.noreply.github.com>"]
+license = "MIT"
+repository = "https://github.com/AkinciGorkem/lectra"
+homepage = "https://github.com/AkinciGorkem/lectra#readme"
+description = "A local-first desktop code-along learning workspace compatible with Udemy."
+
+[lib]
+name = "lectra_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2.8", features = [] }
+
+[dependencies]
+tauri = { version = "2.13", features = ["unstable", "protocol-asset", "tray-icon", "image-png", "image-ico"] }
+tauri-plugin-store = "2.5"
+tauri-plugin-global-shortcut = "2.4"
+tauri-plugin-updater = "2.14"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
