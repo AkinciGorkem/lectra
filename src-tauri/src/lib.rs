@@ -1,13 +1,70 @@
+pub mod error;
+pub mod state;
+
+use std::path::PathBuf;
+
+use tauri::{Manager, RunEvent};
+use tracing_subscriber::EnvFilter;
+
+use crate::state::AppState;
+
+pub fn init_tracing() {
+    let filter = EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| EnvFilter::new("lectra=info,lectra_lib=info,warn"));
+
+    let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let result = tauri::Builder::default()
+    init_tracing();
+
+    let app = match tauri::Builder::default()
         .plugin(tauri_plugin_store::Builder::new().build())
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .plugin(tauri_plugin_updater::Builder::new().build())
-        .run(tauri::generate_context!());
+        .setup(|app| {
+            let data_dir = app.path().app_data_dir().unwrap_or_else(|_| {
+                dirs::data_local_dir()
+                    .unwrap_or_else(|| PathBuf::from("."))
+                    .join("Lectra")
+            });
+            let state = AppState::new(data_dir)?;
+            tracing::info!(
+                data_dir = %state.data_dir.display(),
+                "Lectra application state initialized"
+            );
+            app.manage(state);
+            Ok(())
+        })
+        .build(tauri::generate_context!())
+    {
+        Ok(app) => app,
+        Err(err) => {
+            tracing::error!(error = %err, "failed to build Lectra");
+            std::process::exit(1);
+        }
+    };
 
-    if let Err(err) = result {
-        eprintln!("failed to run Lectra: {err}");
-        std::process::exit(1);
+    app.run(|app_handle, event| {
+        if matches!(event, RunEvent::ExitRequested { .. } | RunEvent::Exit) {
+            if let Some(state) = app_handle.try_state::<AppState>() {
+                if !state.tokens.is_cancelled() {
+                    tracing::info!("Lectra shutting down; cancelling all background tasks");
+                    state.shutdown_all();
+                }
+            }
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn init_tracing_is_idempotent() {
+        init_tracing();
+        init_tracing();
     }
 }
