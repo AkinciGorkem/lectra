@@ -89,6 +89,12 @@ impl AppError {
     }
 }
 
+impl From<rusqlite::Error> for AppError {
+    fn from(err: rusqlite::Error) -> Self {
+        Self::Database(err.to_string())
+    }
+}
+
 #[derive(Serialize)]
 struct SerializedAppError {
     code: &'static str,

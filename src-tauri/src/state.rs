@@ -8,6 +8,7 @@ use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+use crate::db::Database;
 use crate::error::{AppError, AppResult};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -151,6 +152,7 @@ impl Default for DownloaderSettings {
 #[derive(Debug, Clone)]
 pub struct AppState {
     pub data_dir: PathBuf,
+    pub db: Database,
     pub tokens: TaskTokens,
     pub shortcut_lock: Arc<AtomicBool>,
     pub pairing_token: Arc<RwLock<String>>,
@@ -160,19 +162,29 @@ pub struct AppState {
 impl AppState {
     pub fn new(data_dir: PathBuf) -> AppResult<Self> {
         std::fs::create_dir_all(&data_dir)?;
+        let db = Database::open(&data_dir.join("lectra.db"))?;
+        Ok(Self::with_database(data_dir, db))
+    }
 
+    pub fn new_in_memory(data_dir: PathBuf) -> AppResult<Self> {
+        let db = Database::open_in_memory()?;
+        Ok(Self::with_database(data_dir, db))
+    }
+
+    fn with_database(data_dir: PathBuf, db: Database) -> Self {
         let downloader_settings = DownloaderSettings {
             archive_dir: data_dir.join("archives"),
             ..DownloaderSettings::default()
         };
 
-        Ok(Self {
+        Self {
             data_dir,
+            db,
             tokens: TaskTokens::new(),
             shortcut_lock: Arc::new(AtomicBool::new(false)),
             pairing_token: Arc::new(RwLock::new(generate_pairing_token())),
             downloader_settings: Arc::new(RwLock::new(downloader_settings)),
-        })
+        }
     }
 
     pub fn shutdown_all(&self) {
@@ -265,6 +277,7 @@ mod tests {
             );
         }
 
+        drop(state);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -292,8 +305,7 @@ mod tests {
 
     #[test]
     fn rotate_pairing_token_produces_distinct_64_char_hex_tokens() {
-        let dir = temp_data_dir("pairing");
-        let state = AppState::new(dir.clone()).unwrap();
+        let state = AppState::new_in_memory(temp_data_dir("pairing")).unwrap();
 
         let initial = state.current_pairing_token().unwrap();
         let rotated = state.rotate_pairing_token().unwrap();
@@ -305,14 +317,11 @@ mod tests {
         assert!(rotated.chars().all(|c| c.is_ascii_hexdigit()));
         assert_ne!(initial, rotated);
         assert_eq!(rotated, current);
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn shortcut_lock_and_default_settings_behave_as_expected() {
-        let dir = temp_data_dir("defaults");
-        let state = AppState::new(dir.clone()).unwrap();
+        let state = AppState::new_in_memory(temp_data_dir("defaults")).unwrap();
 
         assert!(!state.is_shortcut_locked());
         state.set_shortcut_locked(true);
@@ -324,8 +333,6 @@ mod tests {
             .ends_with(PathBuf::from("Lectra").join("archives")));
         assert!(defaults.pause_on_metered);
         assert!(defaults.max_concurrent >= 1);
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
