@@ -207,3 +207,6 @@ pub fn sanitize_fts5_query(raw: &str) -> String {
         .collect::<Vec<_>>()
         .join(" ")
 }
+
+#[cfg(test)]
+mod tests;
