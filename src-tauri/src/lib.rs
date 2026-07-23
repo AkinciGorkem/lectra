@@ -1,5 +1,6 @@
 pub mod db;
 pub mod error;
+pub mod sidecars;
 pub mod state;
 
 use std::path::PathBuf;
