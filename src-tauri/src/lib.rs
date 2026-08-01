@@ -44,6 +44,12 @@ pub fn run() {
                 "Lectra application state initialized"
             );
             app.manage(state);
+            windowing::init_system_tray(app.handle())?;
+            let startup_prefs = windowing::StartupPrefs::load(app.handle());
+            windowing::register_deferred_tray_hide(
+                app.handle(),
+                startup_prefs.start_minimized_to_tray,
+            );
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![

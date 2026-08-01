@@ -1,7 +1,10 @@
 <script lang="ts">
 	import { invoke, isTauri } from '@tauri-apps/api/core';
+	import { emit } from '@tauri-apps/api/event';
 	import { BookOpen, MonitorPlay, NotebookPen } from 'lucide-svelte';
 	import Titlebar from '../lib/components/titlebar/Titlebar.svelte';
+
+	const WEBVIEW_READY_EVENT = 'lectra://webview-ready';
 
 	interface BackdropStatus {
 		mica_applied: boolean;
@@ -40,6 +43,7 @@
 		}
 
 		void loadBackdropStatus();
+		void emit(WEBVIEW_READY_EVENT);
 
 		return () => {
 			active = false;
