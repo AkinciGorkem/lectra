@@ -2,6 +2,7 @@ pub mod db;
 pub mod error;
 pub mod sidecars;
 pub mod state;
+pub mod windowing;
 
 use std::path::PathBuf;
 
@@ -32,6 +33,12 @@ pub fn run() {
                     .join("Lectra")
             });
             let state = AppState::new(data_dir)?;
+            if let Some(main_window) = app.get_webview_window("main") {
+                let status = windowing::apply_window_backdrop(&main_window);
+                state.set_backdrop_status(status);
+            } else {
+                tracing::warn!("main window not found during setup; keeping fallback backdrop");
+            }
             tracing::info!(
                 data_dir = %state.data_dir.display(),
                 "Lectra application state initialized"
@@ -39,6 +46,9 @@ pub fn run() {
             app.manage(state);
             Ok(())
         })
+        .invoke_handler(tauri::generate_handler![
+            windowing::get_window_backdrop_status
+        ])
         .build(tauri::generate_context!())
     {
         Ok(app) => app,

@@ -21,6 +21,14 @@ body {
 	color: var(--text-primary);
 }
 
+.mica-active {
+	background-color: rgba(32, 32, 32, 0.28);
+}
+
+.mica-fallback {
+	background-color: #292929;
+}
+
 * {
 	box-sizing: border-box;
 	scrollbar-width: thin;

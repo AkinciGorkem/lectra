@@ -10,6 +10,7 @@ use uuid::Uuid;
 
 use crate::db::Database;
 use crate::error::{AppError, AppResult};
+use crate::windowing::BackdropStatus;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Subsystem {
@@ -157,6 +158,7 @@ pub struct AppState {
     pub shortcut_lock: Arc<AtomicBool>,
     pub pairing_token: Arc<RwLock<String>>,
     pub downloader_settings: Arc<RwLock<DownloaderSettings>>,
+    pub backdrop_status: Arc<RwLock<BackdropStatus>>,
 }
 
 impl AppState {
@@ -184,6 +186,7 @@ impl AppState {
             shortcut_lock: Arc::new(AtomicBool::new(false)),
             pairing_token: Arc::new(RwLock::new(generate_pairing_token())),
             downloader_settings: Arc::new(RwLock::new(downloader_settings)),
+            backdrop_status: Arc::new(RwLock::new(BackdropStatus::fallback())),
         }
     }
 
@@ -197,6 +200,21 @@ impl AppState {
 
     pub fn set_shortcut_locked(&self, locked: bool) {
         self.shortcut_lock.store(locked, Ordering::SeqCst);
+    }
+
+    pub fn backdrop_status(&self) -> BackdropStatus {
+        self.backdrop_status
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    pub fn set_backdrop_status(&self, status: BackdropStatus) {
+        let mut guard = self
+            .backdrop_status
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        *guard = status;
     }
 
     pub fn current_pairing_token(&self) -> AppResult<String> {

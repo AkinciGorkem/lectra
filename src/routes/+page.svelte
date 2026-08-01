@@ -1,25 +1,66 @@
 <script lang="ts">
+	import { invoke, isTauri } from '@tauri-apps/api/core';
 	import { BookOpen, MonitorPlay, NotebookPen } from 'lucide-svelte';
+	import Titlebar from '../lib/components/titlebar/Titlebar.svelte';
+
+	interface BackdropStatus {
+		mica_applied: boolean;
+		fallback_hex: string;
+	}
+
+	const FALLBACK_BACKDROP: BackdropStatus = {
+		mica_applied: false,
+		fallback_hex: '#292929'
+	};
+
+	let backdrop = $state<BackdropStatus>(FALLBACK_BACKDROP);
+	let shortcutLocked = $state(false);
+	let pipActive = $state(false);
+
+	const backdropClass = $derived(backdrop.mica_applied ? 'mica-active' : 'mica-fallback');
+
+	$effect(() => {
+		if (!isTauri()) {
+			return;
+		}
+
+		let active = true;
+
+		async function loadBackdropStatus() {
+			try {
+				const status = await invoke<BackdropStatus>('get_window_backdrop_status');
+				if (active) {
+					backdrop = status;
+				}
+			} catch {
+				if (active) {
+					backdrop = FALLBACK_BACKDROP;
+				}
+			}
+		}
+
+		void loadBackdropStatus();
+
+		return () => {
+			active = false;
+		};
+	});
 </script>
 
-<div class="flex h-screen w-screen flex-col overflow-hidden bg-[var(--surface-base)] text-[var(--text-primary)]">
-	<header
-		data-tauri-drag-region
-		class="flex h-11 shrink-0 items-center justify-between border-b border-[var(--border-subtle)] bg-[var(--surface-mica-fallback)] px-4 select-none"
-	>
-		<div class="flex items-center gap-2.5" data-tauri-drag-region>
-			<span
-				class="flex h-5 w-5 items-center justify-center rounded-[5px] bg-[var(--accent-primary)]/15 text-xs font-semibold text-[var(--accent-primary)]"
-			>
-				L
-			</span>
-			<span class="text-sm font-semibold tracking-tight text-[var(--text-primary)]">Lectra</span>
-		</div>
-		<span class="text-xs text-[var(--text-secondary)]">Workspace</span>
-	</header>
+<div class="flex h-screen w-screen flex-col overflow-hidden text-[var(--text-primary)] {backdropClass}">
+	<Titlebar
+		{shortcutLocked}
+		{pipActive}
+		onToggleShortcutLock={() => {
+			shortcutLocked = !shortcutLocked;
+		}}
+		onTogglePip={() => {
+			pipActive = !pipActive;
+		}}
+	/>
 
 	<main class="grid min-h-0 flex-1 grid-cols-[260px_minmax(0,1fr)_320px] divide-x divide-[var(--border-subtle)]">
-		<aside class="flex min-h-0 flex-col bg-[var(--surface-mica-fallback)]">
+		<aside class="flex min-h-0 flex-col bg-transparent">
 			<div class="flex items-center gap-2 border-b border-[var(--border-subtle)] px-4 py-3 text-xs font-medium tracking-wide text-[var(--text-secondary)] uppercase">
 				<BookOpen class="h-3.5 w-3.5 text-[var(--accent-primary)]" />
 				<span>Curriculum</span>
@@ -50,7 +91,7 @@
 			</div>
 		</section>
 
-		<aside class="flex min-h-0 flex-col bg-[var(--surface-mica-fallback)]">
+		<aside class="flex min-h-0 flex-col bg-transparent">
 			<div class="flex items-center gap-2 border-b border-[var(--border-subtle)] px-4 py-3 text-xs font-medium tracking-wide text-[var(--text-secondary)] uppercase">
 				<NotebookPen class="h-3.5 w-3.5 text-[var(--accent-primary)]" />
 				<span>Notes</span>
