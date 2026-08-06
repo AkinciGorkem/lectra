@@ -1,3 +1,4 @@
+pub mod auth;
 pub mod db;
 pub mod error;
 pub mod sidecars;
@@ -53,7 +54,10 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
-            windowing::get_window_backdrop_status
+            windowing::get_window_backdrop_status,
+            auth::open_login_webview,
+            auth::list_accounts,
+            auth::remove_account
         ])
         .build(tauri::generate_context!())
     {

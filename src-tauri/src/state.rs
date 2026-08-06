@@ -8,6 +8,7 @@ use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+use crate::auth::{CredentialStore, InMemoryCredentialStore, WindowsKeyringStore};
 use crate::db::Database;
 use crate::error::{AppError, AppResult};
 use crate::windowing::BackdropStatus;
@@ -154,6 +155,7 @@ impl Default for DownloaderSettings {
 pub struct AppState {
     pub data_dir: PathBuf,
     pub db: Database,
+    pub credentials: Arc<dyn CredentialStore>,
     pub tokens: TaskTokens,
     pub shortcut_lock: Arc<AtomicBool>,
     pub pairing_token: Arc<RwLock<String>>,
@@ -165,15 +167,27 @@ impl AppState {
     pub fn new(data_dir: PathBuf) -> AppResult<Self> {
         std::fs::create_dir_all(&data_dir)?;
         let db = Database::open(&data_dir.join("lectra.db"))?;
-        Ok(Self::with_database(data_dir, db))
+        Ok(Self::with_database(
+            data_dir,
+            db,
+            Arc::new(WindowsKeyringStore),
+        ))
     }
 
     pub fn new_in_memory(data_dir: PathBuf) -> AppResult<Self> {
         let db = Database::open_in_memory()?;
-        Ok(Self::with_database(data_dir, db))
+        Ok(Self::with_database(
+            data_dir,
+            db,
+            Arc::new(InMemoryCredentialStore::new()),
+        ))
     }
 
-    fn with_database(data_dir: PathBuf, db: Database) -> Self {
+    fn with_database(
+        data_dir: PathBuf,
+        db: Database,
+        credentials: Arc<dyn CredentialStore>,
+    ) -> Self {
         let downloader_settings = DownloaderSettings {
             archive_dir: data_dir.join("archives"),
             ..DownloaderSettings::default()
@@ -182,6 +196,7 @@ impl AppState {
         Self {
             data_dir,
             db,
+            credentials,
             tokens: TaskTokens::new(),
             shortcut_lock: Arc::new(AtomicBool::new(false)),
             pairing_token: Arc::new(RwLock::new(generate_pairing_token())),
