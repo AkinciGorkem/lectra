@@ -18,6 +18,8 @@ pub const KEYRING_SERVICE_NAME: &str = "dev.lectra.app";
 pub const ACCOUNT_AUTHENTICATED_EVENT: &str = "lectra://account-authenticated";
 
 const SESSION_COOKIE_NAMES: &[&str] = &["access_token", "dj_session_id", "client_id"];
+const PORTAL_SESSION_COOKIE_NAMES: &[&str] = &["access_token", "dj_session_id"];
+const BLOCKED_PORTAL_SUBDOMAINS: &[&str] = &["trk", "analytics", "events", "pixel"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -166,6 +168,66 @@ pub fn keyring_key_for_account(account_id: &str) -> String {
     format!("account:{account_id}")
 }
 
+fn is_valid_dns_label(label: &str) -> bool {
+    !label.is_empty()
+        && label.len() <= 63
+        && !label.starts_with('-')
+        && !label.ends_with('-')
+        && label
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+fn extract_portal_subdomain_from_domain(raw_domain: &str) -> Option<String> {
+    let trimmed = raw_domain.trim();
+    let host = trimmed
+        .strip_prefix('.')
+        .unwrap_or(trimmed)
+        .to_ascii_lowercase();
+
+    if host == "udemy.com" {
+        return Some("www".to_string());
+    }
+
+    let subdomain = host.strip_suffix(".udemy.com")?;
+    if BLOCKED_PORTAL_SUBDOMAINS.contains(&subdomain) || !is_valid_dns_label(subdomain) {
+        return None;
+    }
+
+    Some(subdomain.to_string())
+}
+
+pub fn resolve_portal_subdomain(cookies: &[CookieRecord]) -> AppResult<String> {
+    let mut fallback_www = false;
+
+    for cookie in cookies {
+        let is_session_cookie = PORTAL_SESSION_COOKIE_NAMES
+            .iter()
+            .any(|name| cookie.name.eq_ignore_ascii_case(name));
+        if !is_session_cookie || cookie.value.trim().is_empty() {
+            continue;
+        }
+
+        let Some(subdomain) = extract_portal_subdomain_from_domain(&cookie.domain) else {
+            continue;
+        };
+
+        if subdomain == "www" {
+            fallback_www = true;
+        } else {
+            return Ok(subdomain);
+        }
+    }
+
+    if fallback_www {
+        return Ok("www".to_string());
+    }
+
+    Err(AppError::PortalResolutionFailed(
+        "no valid non-tracking Udemy session cookie found".to_string(),
+    ))
+}
+
 fn validate_business_subdomain(raw: &str) -> AppResult<String> {
     let candidate = raw.trim().to_ascii_lowercase();
     if candidate.is_empty() || candidate.len() > 63 {
@@ -173,21 +235,17 @@ fn validate_business_subdomain(raw: &str) -> AppResult<String> {
             "business tenant subdomain must be between 1 and 63 characters".to_string(),
         ));
     }
-    if candidate == "trk" {
-        return Err(AppError::InvalidInput(
-            "subdomain 'trk' is reserved for Udemy telemetry and cannot be used as a portal"
-                .to_string(),
-        ));
+    if BLOCKED_PORTAL_SUBDOMAINS.contains(&candidate.as_str()) {
+        return Err(AppError::InvalidInput(format!(
+            "subdomain '{candidate}' is reserved for Udemy telemetry and cannot be used as a portal"
+        )));
     }
     if candidate.starts_with('-') || candidate.ends_with('-') {
         return Err(AppError::InvalidInput(
             "business tenant subdomain cannot start or end with a hyphen".to_string(),
         ));
     }
-    if !candidate
-        .chars()
-        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
-    {
+    if !is_valid_dns_label(&candidate) {
         return Err(AppError::InvalidInput(
             "business tenant subdomain may only contain ASCII letters, digits, and hyphens"
                 .to_string(),
@@ -216,24 +274,12 @@ pub fn login_url_for(account_type: AccountType, custom_subdomain: Option<&str>) 
     }
 }
 
-fn portal_subdomain_from_url(url: &Url) -> Option<String> {
-    let host = url.host_str()?.to_ascii_lowercase();
-    let subdomain = host.strip_suffix(".udemy.com")?;
-    if subdomain.is_empty() || subdomain.contains('.') || subdomain == "trk" {
-        return None;
-    }
-    Some(subdomain.to_string())
-}
-
 fn is_udemy_portal_url(url: &Url) -> bool {
-    if !matches!(url.scheme(), "http" | "https") {
-        return false;
-    }
-    let Some(host) = url.host_str() else {
-        return false;
-    };
-    let lower = host.to_ascii_lowercase();
-    lower == "udemy.com" || (lower.ends_with(".udemy.com") && lower != "trk.udemy.com")
+    matches!(url.scheme(), "http" | "https")
+        && url
+            .host_str()
+            .and_then(extract_portal_subdomain_from_domain)
+            .is_some()
 }
 
 fn extract_authenticated_session_cookies(cookies: &[CookieRecord]) -> Option<Vec<CookieRecord>> {
@@ -242,14 +288,18 @@ fn extract_authenticated_session_cookies(cookies: &[CookieRecord]) -> Option<Vec
     let session_cookies: Vec<CookieRecord> = cookies
         .iter()
         .filter(|cookie| {
-            SESSION_COOKIE_NAMES.contains(&cookie.name.as_str()) && !cookie.value.trim().is_empty()
+            SESSION_COOKIE_NAMES
+                .iter()
+                .any(|name| cookie.name.eq_ignore_ascii_case(name))
+                && !cookie.value.trim().is_empty()
+                && extract_portal_subdomain_from_domain(&cookie.domain).is_some()
         })
         .cloned()
         .collect();
 
     let has_access_token = session_cookies
         .iter()
-        .any(|cookie| cookie.name == "access_token");
+        .any(|cookie| cookie.name.eq_ignore_ascii_case("access_token"));
     if has_access_token {
         Some(session_cookies)
     } else {
@@ -359,7 +409,9 @@ pub fn save_account_cookies(
 ) -> AppResult<AccountSecrets> {
     let access_token = cookies
         .iter()
-        .find(|cookie| cookie.name == "access_token" && !cookie.value.trim().is_empty())
+        .find(|cookie| {
+            cookie.name.eq_ignore_ascii_case("access_token") && !cookie.value.trim().is_empty()
+        })
         .map(|cookie| cookie.value.clone());
 
     let secrets = AccountSecrets {
@@ -397,8 +449,10 @@ pub fn open_login_webview(
     }
 
     let login_url = login_url_for(account_type, portal_subdomain.as_deref())?;
-    let initial_subdomain =
-        portal_subdomain_from_url(&login_url).unwrap_or_else(|| "www".to_string());
+    let initial_subdomain = login_url
+        .host_str()
+        .and_then(extract_portal_subdomain_from_domain)
+        .unwrap_or_else(|| "www".to_string());
 
     let id = Uuid::new_v4().to_string();
     let keyring_service_key = keyring_key_for_account(&id);
@@ -454,7 +508,7 @@ pub fn open_login_webview(
                     }
                 };
 
-                let fallback_domain = page_url.host_str().unwrap_or("www.udemy.com");
+                let fallback_domain = page_url.host_str().unwrap_or_default();
                 let cookie_records: Vec<CookieRecord> = raw_cookies
                     .into_iter()
                     .map(|cookie| CookieRecord {
@@ -475,14 +529,24 @@ pub fn open_login_webview(
                     return;
                 };
 
+                let resolved_subdomain = match resolve_portal_subdomain(&session_cookies) {
+                    Ok(subdomain) => subdomain,
+                    Err(err) => {
+                        tracing::warn!(
+                            account_id = %account_for_hook.id,
+                            error = %err,
+                            "failed to resolve portal subdomain from captured session cookies"
+                        );
+                        return;
+                    }
+                };
+
                 if captured.swap(true, Ordering::AcqRel) {
                     return;
                 }
 
                 let mut updated_account = account_for_hook.clone();
-                if let Some(detected_subdomain) = portal_subdomain_from_url(page_url) {
-                    updated_account.portal_subdomain = detected_subdomain;
-                }
+                updated_account.portal_subdomain = resolved_subdomain;
 
                 if let Err(err) = save_account_cookies(
                     credentials.as_ref(),
@@ -798,5 +862,128 @@ mod tests {
         assert!(state.db.search_fts("pinning", 10).unwrap().is_empty());
 
         remove_account_and_secret(&state.db, state.credentials.as_ref(), "acc-a").unwrap();
+    }
+
+    #[test]
+    fn resolve_portal_subdomain_handles_www_and_bare_udemy_domains() {
+        assert_eq!(
+            resolve_portal_subdomain(&[sample_cookie("access_token", "tok", "www.udemy.com")])
+                .unwrap(),
+            "www"
+        );
+        assert_eq!(
+            resolve_portal_subdomain(&[sample_cookie("access_token", "tok", ".www.udemy.com")])
+                .unwrap(),
+            "www"
+        );
+        assert_eq!(
+            resolve_portal_subdomain(&[sample_cookie("access_token", "tok", ".udemy.com")])
+                .unwrap(),
+            "www"
+        );
+        assert_eq!(
+            resolve_portal_subdomain(&[sample_cookie("DJ_SESSION_ID", "dj", "UDEMY.COM")]).unwrap(),
+            "www"
+        );
+    }
+
+    #[test]
+    fn resolve_portal_subdomain_prefers_enterprise_tenant_over_wildcard_domain() {
+        let wildcard_first = vec![
+            sample_cookie("access_token", "tok_sso", ".udemy.com"),
+            sample_cookie("dj_session_id", "dj_sso", "acme-corp.udemy.com"),
+        ];
+        assert_eq!(
+            resolve_portal_subdomain(&wildcard_first).unwrap(),
+            "acme-corp"
+        );
+
+        let tenant_first = vec![
+            sample_cookie("DJ_SESSION_ID", "dj_sso", ".ACME-CORP.UDEMY.COM"),
+            sample_cookie("access_token", "tok_sso", "www.udemy.com"),
+        ];
+        assert_eq!(
+            resolve_portal_subdomain(&tenant_first).unwrap(),
+            "acme-corp"
+        );
+    }
+
+    #[test]
+    fn resolve_portal_subdomain_resolves_gale_public_library() {
+        let gale_only = vec![sample_cookie("access_token", "tok_gale", "gale.udemy.com")];
+        assert_eq!(resolve_portal_subdomain(&gale_only).unwrap(), "gale");
+
+        let gale_with_wildcard = vec![
+            sample_cookie("access_token", "tok_gale", ".udemy.com"),
+            sample_cookie("dj_session_id", "dj_gale", ".gale.udemy.com"),
+        ];
+        assert_eq!(
+            resolve_portal_subdomain(&gale_with_wildcard).unwrap(),
+            "gale"
+        );
+    }
+
+    #[test]
+    fn resolve_portal_subdomain_ignores_trk_and_telemetry_cookies_and_falls_back_or_errors() {
+        let with_valid_fallback = vec![
+            sample_cookie("access_token", "trk_tok", "trk.udemy.com"),
+            sample_cookie("dj_session_id", "sub_trk_dj", "sub.trk.udemy.com"),
+            sample_cookie("access_token", "analytics_tok", "analytics.udemy.com"),
+            sample_cookie("dj_session_id", "events_dj", "events.udemy.com"),
+            sample_cookie("access_token", "pixel_tok", "pixel.udemy.com"),
+            sample_cookie("access_token", "real_tok", ".udemy.com"),
+        ];
+        assert_eq!(
+            resolve_portal_subdomain(&with_valid_fallback).unwrap(),
+            "www"
+        );
+
+        let with_tenant_fallback = vec![
+            sample_cookie("access_token", "trk_tok", ".trk.udemy.com"),
+            sample_cookie("dj_session_id", "sub_trk_dj", "edge.trk.udemy.com"),
+            sample_cookie("dj_session_id", "tenant_dj", "acme-corp.udemy.com"),
+        ];
+        assert_eq!(
+            resolve_portal_subdomain(&with_tenant_fallback).unwrap(),
+            "acme-corp"
+        );
+
+        let only_invalid_or_tracking = vec![
+            sample_cookie("access_token", "trk_tok", "trk.udemy.com"),
+            sample_cookie("dj_session_id", "sub_trk_dj", "sub.trk.udemy.com"),
+            sample_cookie("access_token", "analytics_tok", "analytics.udemy.com"),
+            sample_cookie("dj_session_id", "events_dj", "events.udemy.com"),
+            sample_cookie("access_token", "pixel_tok", "pixel.udemy.com"),
+            sample_cookie("access_token", "foreign_tok", "eviludemy.com"),
+            sample_cookie("access_token", "foreign_tok2", "udemy.com.evil.com"),
+            sample_cookie("access_token", "multi_label", "a.b.udemy.com"),
+            sample_cookie("access_token", "bad_label", "-acme.udemy.com"),
+            sample_cookie("access_token", "   ", "acme-corp.udemy.com"),
+            sample_cookie("client_id", "cid_only", "acme-corp.udemy.com"),
+            sample_cookie("_ga", "GA1.2.3", "gale.udemy.com"),
+        ];
+        let err = resolve_portal_subdomain(&only_invalid_or_tracking).unwrap_err();
+        assert_eq!(err.code(), "PORTAL_RESOLUTION_FAILED");
+
+        let empty_err = resolve_portal_subdomain(&[]).unwrap_err();
+        assert_eq!(empty_err.code(), "PORTAL_RESOLUTION_FAILED");
+    }
+
+    #[test]
+    fn extract_authenticated_session_ignores_tracking_domain_tokens() {
+        let trk_only = vec![
+            sample_cookie("access_token", "trk_tok", "trk.udemy.com"),
+            sample_cookie("dj_session_id", "sub_trk_dj", "sub.trk.udemy.com"),
+        ];
+        assert!(extract_authenticated_session_cookies(&trk_only).is_none());
+
+        let mixed = vec![
+            sample_cookie("access_token", "trk_tok", "trk.udemy.com"),
+            sample_cookie("access_token", "real_tok", ".udemy.com"),
+            sample_cookie("dj_session_id", "tenant_dj", "acme-corp.udemy.com"),
+        ];
+        let extracted = extract_authenticated_session_cookies(&mixed).unwrap();
+        assert_eq!(extracted.len(), 2);
+        assert_eq!(resolve_portal_subdomain(&extracted).unwrap(), "acme-corp");
     }
 }
