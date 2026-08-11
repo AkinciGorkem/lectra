@@ -1,3 +1,4 @@
+pub mod api;
 pub mod auth;
 pub mod db;
 pub mod error;
@@ -57,7 +58,9 @@ pub fn run() {
             windowing::get_window_backdrop_status,
             auth::open_login_webview,
             auth::list_accounts,
-            auth::remove_account
+            auth::remove_account,
+            api::complete_webview_fetch,
+            api::sync_account_library
         ])
         .build(tauri::generate_context!())
     {

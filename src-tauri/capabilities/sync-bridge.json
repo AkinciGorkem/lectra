@@ -1,0 +1,11 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "sync-bridge",
+  "description": "Scoped remote IPC bridge for hidden Udemy API fetch webviews.",
+  "local": false,
+  "remote": {
+    "urls": ["https://*.udemy.com/*"]
+  },
+  "windows": ["sync-bridge-*"],
+  "permissions": []
+}

@@ -228,11 +228,11 @@ pub fn resolve_portal_subdomain(cookies: &[CookieRecord]) -> AppResult<String> {
     ))
 }
 
-fn validate_business_subdomain(raw: &str) -> AppResult<String> {
+pub fn validate_portal_subdomain(raw: &str) -> AppResult<String> {
     let candidate = raw.trim().to_ascii_lowercase();
     if candidate.is_empty() || candidate.len() > 63 {
         return Err(AppError::InvalidInput(
-            "business tenant subdomain must be between 1 and 63 characters".to_string(),
+            "portal subdomain must be between 1 and 63 characters".to_string(),
         ));
     }
     if BLOCKED_PORTAL_SUBDOMAINS.contains(&candidate.as_str()) {
@@ -242,13 +242,12 @@ fn validate_business_subdomain(raw: &str) -> AppResult<String> {
     }
     if candidate.starts_with('-') || candidate.ends_with('-') {
         return Err(AppError::InvalidInput(
-            "business tenant subdomain cannot start or end with a hyphen".to_string(),
+            "portal subdomain cannot start or end with a hyphen".to_string(),
         ));
     }
     if !is_valid_dns_label(&candidate) {
         return Err(AppError::InvalidInput(
-            "business tenant subdomain may only contain ASCII letters, digits, and hyphens"
-                .to_string(),
+            "portal subdomain may only contain ASCII letters, digits, and hyphens".to_string(),
         ));
     }
     Ok(candidate)
@@ -266,7 +265,7 @@ pub fn login_url_for(account_type: AccountType, custom_subdomain: Option<&str>) 
             let raw = custom_subdomain.ok_or_else(|| {
                 AppError::InvalidInput("business accounts require a tenant subdomain".to_string())
             })?;
-            let tenant = validate_business_subdomain(raw)?;
+            let tenant = validate_portal_subdomain(raw)?;
             Url::parse(&format!("https://{tenant}.udemy.com/")).map_err(|err| {
                 AppError::InvalidInput(format!("invalid business portal URL: {err}"))
             })
@@ -334,6 +333,50 @@ pub fn upsert_account(db: &Database, account: &AccountDto) -> AppResult<()> {
             ],
         )?;
         Ok(())
+    })
+}
+
+pub fn get_account_from_db(db: &Database, account_id: &str) -> AppResult<Option<AccountDto>> {
+    db.with_conn(|conn| {
+        let row = conn
+            .query_row(
+                "SELECT id, label, account_type, portal_subdomain, keyring_service_key, last_sync_at
+                 FROM accounts
+                 WHERE id = ?1",
+                params![account_id],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, String>(4)?,
+                        row.get::<_, Option<i64>>(5)?,
+                    ))
+                },
+            )
+            .optional()?;
+
+        let Some((
+            id,
+            label,
+            account_type_raw,
+            portal_subdomain,
+            keyring_service_key,
+            last_sync_at,
+        )) = row
+        else {
+            return Ok(None);
+        };
+
+        Ok(Some(AccountDto {
+            id,
+            label,
+            account_type: AccountType::from_db_str(&account_type_raw)?,
+            portal_subdomain,
+            keyring_service_key,
+            last_sync_at,
+        }))
     })
 }
 

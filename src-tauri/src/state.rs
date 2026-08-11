@@ -8,6 +8,7 @@ use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+use crate::api::PendingWebviewFetches;
 use crate::auth::{CredentialStore, InMemoryCredentialStore, WindowsKeyringStore};
 use crate::db::Database;
 use crate::error::{AppError, AppResult};
@@ -157,6 +158,7 @@ pub struct AppState {
     pub db: Database,
     pub credentials: Arc<dyn CredentialStore>,
     pub tokens: TaskTokens,
+    pub webview_fetches: Arc<PendingWebviewFetches>,
     pub shortcut_lock: Arc<AtomicBool>,
     pub pairing_token: Arc<RwLock<String>>,
     pub downloader_settings: Arc<RwLock<DownloaderSettings>>,
@@ -198,6 +200,7 @@ impl AppState {
             db,
             credentials,
             tokens: TaskTokens::new(),
+            webview_fetches: Arc::new(PendingWebviewFetches::new()),
             shortcut_lock: Arc::new(AtomicBool::new(false)),
             pairing_token: Arc::new(RwLock::new(generate_pairing_token())),
             downloader_settings: Arc::new(RwLock::new(downloader_settings)),
@@ -207,6 +210,7 @@ impl AppState {
 
     pub fn shutdown_all(&self) {
         self.tokens.cancel_all();
+        self.webview_fetches.clear();
     }
 
     pub fn is_shortcut_locked(&self) -> bool {
