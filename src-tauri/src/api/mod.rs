@@ -1,3 +1,5 @@
+pub mod drm;
+
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::future::Future;
@@ -28,6 +30,8 @@ const WEBVIEW_LOAD_TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_SYNC_PAGES: usize = 50;
 const COURSE_FIELDS: &str = "id,title,visible_instructors,image_480x270,estimated_content_length,avg_rating_recent,completion_ratio,course_is_drmed";
 const LECTURE_FIELDS: &str = "id,title,object_index,asset,supplementary_assets,is_drmed";
+const ASSET_FIELDS: &str =
+    "asset_type,time_estimation,is_drmed,media_license_token,media_sources,stream_urls";
 const CHAPTER_FIELDS: &str = "id,title,object_index";
 const QUIZ_FIELDS: &str = "id,title,object_index";
 const LECTURE_TITLE_FTS_SOURCE: &str = "lecture_title";
@@ -59,7 +63,7 @@ pub fn curriculum_items_url(portal_subdomain: &str, course_id: i64) -> AppResult
     }
     let base = portal_base_url(portal_subdomain)?;
     Ok(format!(
-        "{base}/api-2.0/courses/{course_id}/cached-subscriber-curriculum-items?page_size=200&fields[lecture]={LECTURE_FIELDS}&fields[chapter]={CHAPTER_FIELDS}&fields[quiz]={QUIZ_FIELDS}"
+        "{base}/api-2.0/courses/{course_id}/cached-subscriber-curriculum-items?page_size=200&fields[lecture]={LECTURE_FIELDS}&fields[asset]={ASSET_FIELDS}&fields[chapter]={CHAPTER_FIELDS}&fields[quiz]={QUIZ_FIELDS}"
     ))
 }
 
@@ -169,6 +173,7 @@ pub struct ParsedCourse {
     pub total_duration_sec: i64,
     pub avg_rating: f64,
     pub completion_ratio: f64,
+    pub is_drm_flagged: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -205,6 +210,8 @@ pub struct ParsedLecture {
     pub title: String,
     pub asset_type: LectureAssetType,
     pub duration_sec: i64,
+    pub is_drm_protected: bool,
+    pub stream_url_cache: Option<String>,
     pub attachments_json: String,
 }
 
@@ -338,6 +345,8 @@ fn parse_course_item(item: &Value) -> Option<ParsedCourse> {
         .filter(|v| v.is_finite())
         .unwrap_or(0.0);
 
+    let is_drm_flagged = drm::detect_course_drm(item);
+
     Some(ParsedCourse {
         id,
         title,
@@ -346,6 +355,7 @@ fn parse_course_item(item: &Value) -> Option<ParsedCourse> {
         total_duration_sec,
         avg_rating,
         completion_ratio,
+        is_drm_flagged,
     })
 }
 
@@ -406,6 +416,7 @@ fn parse_curriculum_page(
     status: u16,
     body: &str,
     mut current_section_id: Option<i64>,
+    course_is_drm_flagged: bool,
 ) -> AppResult<(ParsedCurriculum, Option<i64>, Option<String>)> {
     let (results, next_url) = validate_and_extract_results(status, body)?;
     let mut curriculum = ParsedCurriculum::default();
@@ -462,6 +473,9 @@ fn parse_curriculum_page(
                     .unwrap_or(0)
                     .max(0);
 
+                let is_drm_protected = drm::detect_lecture_drm(item, course_is_drm_flagged);
+                let stream_url_cache = drm::extract_non_drm_stream_url(item, is_drm_protected);
+
                 let attachments_json =
                     match obj.get("supplementary_assets").and_then(Value::as_array) {
                         Some(assets) => serde_json::to_string(assets)?,
@@ -475,6 +489,8 @@ fn parse_curriculum_page(
                     title,
                     asset_type,
                     duration_sec,
+                    is_drm_protected,
+                    stream_url_cache,
                     attachments_json,
                 });
             }
@@ -485,8 +501,12 @@ fn parse_curriculum_page(
     Ok((curriculum, current_section_id, next_url))
 }
 
-pub fn parse_curriculum_payload(status: u16, body: &str) -> AppResult<ParsedCurriculum> {
-    let (curriculum, _, _) = parse_curriculum_page(status, body, None)?;
+pub fn parse_curriculum_payload(
+    status: u16,
+    body: &str,
+    course_is_drm_flagged: bool,
+) -> AppResult<ParsedCurriculum> {
+    let (curriculum, _, _) = parse_curriculum_page(status, body, None, course_is_drm_flagged)?;
     Ok(curriculum)
 }
 
@@ -773,15 +793,17 @@ pub fn persist_synced_course(
                 thumbnail_url,
                 total_duration_sec,
                 avg_rating,
-                completion_ratio
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                completion_ratio,
+                is_drm_flagged
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
              ON CONFLICT(id, account_id) DO UPDATE SET
                 title = excluded.title,
                 instructor_name = excluded.instructor_name,
                 thumbnail_url = excluded.thumbnail_url,
                 total_duration_sec = excluded.total_duration_sec,
                 avg_rating = excluded.avg_rating,
-                completion_ratio = excluded.completion_ratio",
+                completion_ratio = excluded.completion_ratio,
+                is_drm_flagged = excluded.is_drm_flagged",
             params![
                 course.id,
                 account_id,
@@ -791,6 +813,7 @@ pub fn persist_synced_course(
                 course.total_duration_sec,
                 course.avg_rating,
                 course.completion_ratio,
+                i64::from(course.is_drm_flagged),
             ],
         )?;
         tx.execute(
@@ -829,6 +852,12 @@ pub fn persist_synced_curriculum(
         }
 
         for lecture in &curriculum.lectures {
+            let stream_url_cache = if lecture.is_drm_protected {
+                None
+            } else {
+                lecture.stream_url_cache.as_deref()
+            };
+
             tx.execute(
                 "INSERT INTO lectures (
                     id,
@@ -839,8 +868,10 @@ pub fn persist_synced_curriculum(
                     title,
                     asset_type,
                     duration_sec,
+                    is_drm_protected,
+                    stream_url_cache,
                     attachments_json
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
                  ON CONFLICT(id) DO UPDATE SET
                     section_id = excluded.section_id,
                     course_id = excluded.course_id,
@@ -849,6 +880,8 @@ pub fn persist_synced_curriculum(
                     title = excluded.title,
                     asset_type = excluded.asset_type,
                     duration_sec = excluded.duration_sec,
+                    is_drm_protected = excluded.is_drm_protected,
+                    stream_url_cache = excluded.stream_url_cache,
                     attachments_json = excluded.attachments_json",
                 params![
                     lecture.id,
@@ -859,6 +892,8 @@ pub fn persist_synced_curriculum(
                     lecture.title,
                     lecture.asset_type.as_db_str(),
                     lecture.duration_sec,
+                    i64::from(lecture.is_drm_protected),
+                    stream_url_cache,
                     lecture.attachments_json,
                 ],
             )?;
@@ -930,6 +965,7 @@ where
 
 async fn fetch_full_curriculum<F, Fut>(
     course_id: i64,
+    course_is_drm_flagged: bool,
     portal_subdomain: &str,
     secrets: &AccountSecrets,
     cancel: &CancellationToken,
@@ -960,8 +996,12 @@ where
             validated.to_string(),
         )
         .await?;
-        let (page_curriculum, last_section_id, page_next) =
-            parse_curriculum_page(resp.status, &resp.body, current_section_id)?;
+        let (page_curriculum, last_section_id, page_next) = parse_curriculum_page(
+            resp.status,
+            &resp.body,
+            current_section_id,
+            course_is_drm_flagged,
+        )?;
         current_section_id = last_section_id;
         combined.sections.extend(page_curriculum.sections);
         combined.lectures.extend(page_curriculum.lectures);
@@ -1081,6 +1121,7 @@ where
         persist_synced_course(db, &account.id, course)?;
         let curriculum = fetch_full_curriculum(
             course.id,
+            course.is_drm_flagged,
             &portal_subdomain,
             &secrets,
             &cancel,
@@ -1186,7 +1227,7 @@ mod tests {
         );
         assert_eq!(
             curriculum_items_url("gale", 4242).unwrap(),
-            "https://gale.udemy.com/api-2.0/courses/4242/cached-subscriber-curriculum-items?page_size=200&fields[lecture]=id,title,object_index,asset,supplementary_assets,is_drmed&fields[chapter]=id,title,object_index&fields[quiz]=id,title,object_index"
+            "https://gale.udemy.com/api-2.0/courses/4242/cached-subscriber-curriculum-items?page_size=200&fields[lecture]=id,title,object_index,asset,supplementary_assets,is_drmed&fields[asset]=asset_type,time_estimation,is_drmed,media_license_token,media_sources,stream_urls&fields[chapter]=id,title,object_index&fields[quiz]=id,title,object_index"
         );
 
         assert_eq!(
@@ -1317,7 +1358,7 @@ mod tests {
             ]
         }"#;
 
-        let curriculum = parse_curriculum_payload(200, json).unwrap();
+        let curriculum = parse_curriculum_payload(200, json, false).unwrap();
         assert_eq!(curriculum.sections.len(), 1);
         assert_eq!(curriculum.sections[0].id, 500);
         assert_eq!(curriculum.lectures.len(), 5);
@@ -1337,7 +1378,7 @@ mod tests {
             LectureAssetType::CodingExercise
         );
 
-        let err = parse_curriculum_payload(200, r#"{"count": 0}"#).unwrap_err();
+        let err = parse_curriculum_payload(200, r#"{"count": 0}"#, false).unwrap_err();
         assert_eq!(err.code(), "SESSION_OR_CLOUDFLARE_CHALLENGE");
     }
 
@@ -1687,5 +1728,118 @@ mod tests {
         let downgrade =
             validate_same_portal_url("http://acme.udemy.com/api-2.0/courses", "acme").unwrap_err();
         assert_eq!(downgrade.code(), "INVALID_INPUT");
+    }
+
+    #[test]
+    fn persist_synced_curriculum_clears_stream_url_cache_when_lecture_becomes_drm() {
+        let state = AppState::new_in_memory(PathBuf::from("test-drm-persist")).unwrap();
+        let account = AccountDto {
+            id: "acc-drm".to_string(),
+            label: "Personal".to_string(),
+            account_type: AccountType::Personal,
+            portal_subdomain: "www".to_string(),
+            keyring_service_key: keyring_key_for_account("acc-drm"),
+            last_sync_at: None,
+        };
+        upsert_account(&state.db, &account).unwrap();
+
+        let non_drm_course = &parse_courses_payload(
+            200,
+            r#"{"results":[{"id":301,"title":"Clear Course","course_is_drmed":false}]}"#,
+        )
+        .unwrap()[0];
+        assert!(!non_drm_course.is_drm_flagged);
+        persist_synced_course(&state.db, &account.id, non_drm_course).unwrap();
+
+        let initial_curriculum = parse_curriculum_payload(
+            200,
+            r#"{
+                "results": [
+                    {"_class": "chapter", "id": 3000, "object_index": 1, "title": "Intro"},
+                    {
+                        "_class": "lecture",
+                        "id": 3001,
+                        "object_index": 1,
+                        "title": "Lesson 1",
+                        "asset": {
+                            "asset_type": "Video",
+                            "time_estimation": 120,
+                            "stream_urls": {
+                                "Video": [
+                                    {"type": "video/mp4", "label": "480", "file": "https://cdn.example/480.mp4"},
+                                    {"type": "video/mp4", "label": "1080", "file": "https://cdn.example/1080.mp4"}
+                                ]
+                            }
+                        }
+                    }
+                ]
+            }"#,
+            non_drm_course.is_drm_flagged,
+        )
+        .unwrap();
+        assert!(!initial_curriculum.lectures[0].is_drm_protected);
+        assert_eq!(
+            initial_curriculum.lectures[0].stream_url_cache.as_deref(),
+            Some("https://cdn.example/1080.mp4")
+        );
+        persist_synced_curriculum(&state.db, &account.id, 301, &initial_curriculum).unwrap();
+
+        let drm_course = &parse_courses_payload(
+            200,
+            r#"{"results":[{"id":301,"title":"Clear Course","course_is_drmed":true}]}"#,
+        )
+        .unwrap()[0];
+        assert!(drm_course.is_drm_flagged);
+        persist_synced_course(&state.db, &account.id, drm_course).unwrap();
+
+        let drm_curriculum = parse_curriculum_payload(
+            200,
+            r#"{
+                "results": [
+                    {"_class": "chapter", "id": 3000, "object_index": 1, "title": "Intro"},
+                    {
+                        "_class": "lecture",
+                        "id": 3001,
+                        "object_index": 1,
+                        "title": "Lesson 1",
+                        "asset": {
+                            "asset_type": "Video",
+                            "time_estimation": 120,
+                            "media_license_token": "tok_drm",
+                            "stream_urls": {
+                                "Video": [
+                                    {"type": "video/mp4", "label": "1080", "file": "https://cdn.example/1080.mp4"}
+                                ]
+                            }
+                        }
+                    }
+                ]
+            }"#,
+            drm_course.is_drm_flagged,
+        )
+        .unwrap();
+        assert!(drm_curriculum.lectures[0].is_drm_protected);
+        assert!(drm_curriculum.lectures[0].stream_url_cache.is_none());
+        persist_synced_curriculum(&state.db, &account.id, 301, &drm_curriculum).unwrap();
+
+        let (course_drm, lecture_drm, cached_url): (i64, i64, Option<String>) = state
+            .db
+            .with_conn(|conn| {
+                let c_drm: i64 = conn.query_row(
+                    "SELECT is_drm_flagged FROM courses WHERE id = 301 AND account_id = 'acc-drm'",
+                    [],
+                    |row| row.get(0),
+                )?;
+                let (l_drm, url): (i64, Option<String>) = conn.query_row(
+                    "SELECT is_drm_protected, stream_url_cache FROM lectures WHERE id = 3001",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )?;
+                Ok((c_drm, l_drm, url))
+            })
+            .unwrap();
+        assert_eq!(course_drm, 1);
+        assert_eq!(lecture_drm, 1);
+        assert!(cached_url.is_none());
     }
 }
