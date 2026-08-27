@@ -4,11 +4,24 @@
 	--surface-base: #202020;
 	--surface-mica-fallback: #292929;
 	--surface-elevated: #2C2C2C;
+	--surface-elevated-alt: #323232;
 	--surface-hover: #353535;
 	--border-subtle: rgba(255, 255, 255, 0.08);
+	--border-strong: rgba(255, 255, 255, 0.14);
 	--text-primary: #F3F3F3;
 	--text-secondary: #B4B4B4;
+	--text-muted: #8A8A8A;
 	--accent-primary: #60CDFF;
+	--accent-hover: #7AD6FF;
+	--accent-subtle: rgba(96, 205, 255, 0.14);
+	--status-warning: #FCE100;
+	--status-warning-bg: rgba(252, 225, 0, 0.1);
+	--status-warning-border: rgba(252, 225, 0, 0.28);
+	--status-danger: #FF99A4;
+	--status-danger-bg: rgba(196, 43, 28, 0.18);
+	--status-danger-border: rgba(255, 153, 164, 0.28);
+	--status-success: #6CCB5F;
+	--shadow-flyout: 0 12px 32px rgba(0, 0, 0, 0.52), 0 0 0 1px rgba(255, 255, 255, 0.08);
 	color-scheme: dark;
 }
 
@@ -26,7 +39,38 @@ body {
 }
 
 .mica-fallback {
-	background-color: #292929;
+	background-color: var(--surface-mica-fallback);
+}
+
+.fluent-surface-base {
+	background-color: var(--surface-base);
+}
+
+.fluent-card {
+	background-color: var(--surface-elevated);
+	border: 1px solid var(--border-subtle);
+	border-radius: 8px;
+}
+
+.fluent-bar {
+	background-color: var(--surface-elevated);
+	border-bottom: 1px solid var(--border-subtle);
+}
+
+.fluent-flyout {
+	background-color: var(--surface-elevated);
+	border: 1px solid var(--border-strong);
+	border-radius: 10px;
+	box-shadow: var(--shadow-flyout);
+}
+
+.fluent-btn-accent {
+	background-color: var(--accent-primary);
+	color: #101418;
+}
+
+.fluent-btn-accent:hover:not(:disabled) {
+	background-color: var(--accent-hover);
 }
 
 * {

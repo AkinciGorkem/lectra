@@ -1,15 +1,12 @@
 <script lang="ts">
-	import { invoke, isTauri } from '@tauri-apps/api/core';
+	import { isTauri } from '@tauri-apps/api/core';
 	import { emit } from '@tauri-apps/api/event';
 	import { BookOpen, MonitorPlay, NotebookPen } from 'lucide-svelte';
+	import AccountSwitcher from '../lib/components/library/AccountSwitcher.svelte';
 	import Titlebar from '../lib/components/titlebar/Titlebar.svelte';
-
-	const WEBVIEW_READY_EVENT = 'lectra://webview-ready';
-
-	interface BackdropStatus {
-		mica_applied: boolean;
-		fallback_hex: string;
-	}
+	import { WEBVIEW_READY_EVENT, getWindowBackdropStatus } from '../lib/ipc';
+	import { accountsStore } from '../lib/state/accounts.svelte';
+	import type { BackdropStatus } from '../lib/types';
 
 	const FALLBACK_BACKDROP: BackdropStatus = {
 		mica_applied: false,
@@ -19,8 +16,10 @@
 	let backdrop = $state<BackdropStatus>(FALLBACK_BACKDROP);
 	let shortcutLocked = $state(false);
 	let pipActive = $state(false);
+	let overlayOpen = $state(false);
 
 	const backdropClass = $derived(backdrop.mica_applied ? 'mica-active' : 'mica-fallback');
+	const workspaceLabel = $derived(accountsStore.activeAccount?.label ?? 'Workspace');
 
 	$effect(() => {
 		if (!isTauri()) {
@@ -29,9 +28,9 @@
 
 		let active = true;
 
-		async function loadBackdropStatus() {
+		async function initializeWorkspace() {
 			try {
-				const status = await invoke<BackdropStatus>('get_window_backdrop_status');
+				const status = await getWindowBackdropStatus();
 				if (active) {
 					backdrop = status;
 				}
@@ -40,9 +39,13 @@
 					backdrop = FALLBACK_BACKDROP;
 				}
 			}
+
+			if (active) {
+				await accountsStore.loadAccounts();
+			}
 		}
 
-		void loadBackdropStatus();
+		void initializeWorkspace();
 		void emit(WEBVIEW_READY_EVENT);
 
 		return () => {
@@ -51,8 +54,12 @@
 	});
 </script>
 
-<div class="flex h-screen w-screen flex-col overflow-hidden text-[var(--text-primary)] {backdropClass}">
+<div
+	data-overlay-open={overlayOpen ? 'true' : 'false'}
+	class="flex h-screen w-screen flex-col overflow-hidden text-[var(--text-primary)] {backdropClass}"
+>
 	<Titlebar
+		{workspaceLabel}
 		{shortcutLocked}
 		{pipActive}
 		onToggleShortcutLock={() => {
@@ -60,6 +67,12 @@
 		}}
 		onTogglePip={() => {
 			pipActive = !pipActive;
+		}}
+	/>
+
+	<AccountSwitcher
+		onOverlayChange={(open) => {
+			overlayOpen = open;
 		}}
 	/>
 
@@ -72,24 +85,29 @@
 			<div class="flex flex-1 flex-col items-center justify-center gap-2 px-5 text-center">
 				<p class="text-sm font-medium text-[var(--text-primary)]">No course loaded</p>
 				<p class="text-xs leading-relaxed text-[var(--text-secondary)]">
-					Import or open a course to browse sections and lessons here.
+					{#if accountsStore.activeAccount}
+						Sync {accountsStore.activeAccount.label} ({accountsStore.activeAccount.portal_subdomain}.udemy.com)
+						to pull courses and curriculum into your local library.
+					{:else}
+						Connect a Udemy account above to sync your library and browse lessons here.
+					{/if}
 				</p>
 			</div>
 		</aside>
 
-		<section class="flex min-h-0 flex-col bg-[var(--surface-base)]">
+		<section class="fluent-surface-base flex min-h-0 flex-col">
 			<div class="flex items-center gap-2 border-b border-[var(--border-subtle)] px-4 py-3 text-xs font-medium tracking-wide text-[var(--text-secondary)] uppercase">
 				<MonitorPlay class="h-3.5 w-3.5 text-[var(--accent-primary)]" />
 				<span>Stage</span>
 			</div>
 			<div class="flex flex-1 flex-col items-center justify-center gap-3 p-8 text-center">
-				<div class="flex h-12 w-12 items-center justify-center rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-elevated)]">
+				<div class="fluent-card flex h-12 w-12 items-center justify-center rounded-xl">
 					<MonitorPlay class="h-5 w-5 text-[var(--accent-primary)]" />
 				</div>
 				<div class="max-w-sm space-y-1">
 					<h1 class="text-base font-semibold text-[var(--text-primary)]">Ready for your next lesson</h1>
 					<p class="text-xs leading-relaxed text-[var(--text-secondary)]">
-						Select a lesson once a course is available to start watching and coding along.
+						Select a lesson once a course is synced to start watching and coding along.
 					</p>
 				</div>
 			</div>

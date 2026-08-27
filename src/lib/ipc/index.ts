@@ -1,0 +1,43 @@
+import { Channel, invoke } from '@tauri-apps/api/core';
+import type { AccountDto, AccountType, BackdropStatus, SyncProgress } from '../types';
+
+export const WEBVIEW_READY_EVENT = 'lectra://webview-ready';
+export const ACCOUNT_AUTHENTICATED_EVENT = 'lectra://account-authenticated';
+
+export interface OpenLoginWebviewArgs {
+	label: string;
+	accountType: AccountType;
+	portalSubdomain?: string;
+}
+
+export function getWindowBackdropStatus(): Promise<BackdropStatus> {
+	return invoke<BackdropStatus>('get_window_backdrop_status');
+}
+
+export function listAccounts(): Promise<AccountDto[]> {
+	return invoke<AccountDto[]>('list_accounts');
+}
+
+export function openLoginWebview(args: OpenLoginWebviewArgs): Promise<AccountDto> {
+	const trimmedSubdomain = args.portalSubdomain?.trim();
+	return invoke<AccountDto>('open_login_webview', {
+		label: args.label,
+		accountType: args.accountType,
+		portalSubdomain: trimmedSubdomain ? trimmedSubdomain : null
+	});
+}
+
+export function removeAccount(accountId: string): Promise<void> {
+	return invoke<void>('remove_account', { accountId });
+}
+
+export function syncAccountLibrary(
+	accountId: string,
+	onProgress: (progress: SyncProgress) => void
+): Promise<SyncProgress> {
+	const channel = new Channel<SyncProgress>(onProgress);
+	return invoke<SyncProgress>('sync_account_library', {
+		accountId,
+		onProgress: channel
+	});
+}
