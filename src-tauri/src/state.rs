@@ -12,6 +12,7 @@ use crate::api::PendingWebviewFetches;
 use crate::auth::{CredentialStore, InMemoryCredentialStore, WindowsKeyringStore};
 use crate::db::Database;
 use crate::error::{AppError, AppResult};
+use crate::player_bridge::ActivePlayerState;
 use crate::windowing::BackdropStatus;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -163,6 +164,7 @@ pub struct AppState {
     pub pairing_token: Arc<RwLock<String>>,
     pub downloader_settings: Arc<RwLock<DownloaderSettings>>,
     pub backdrop_status: Arc<RwLock<BackdropStatus>>,
+    pub player: Arc<RwLock<ActivePlayerState>>,
 }
 
 impl AppState {
@@ -205,6 +207,7 @@ impl AppState {
             pairing_token: Arc::new(RwLock::new(generate_pairing_token())),
             downloader_settings: Arc::new(RwLock::new(downloader_settings)),
             backdrop_status: Arc::new(RwLock::new(BackdropStatus::fallback())),
+            player: Arc::new(RwLock::new(ActivePlayerState::default())),
         }
     }
 

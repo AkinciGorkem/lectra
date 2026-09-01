@@ -1,0 +1,11 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "udemy-child",
+  "description": "Isolated remote capability for the Engine A Udemy child WebView2 with zero filesystem, shell, sidecar, store, or SQLite permissions.",
+  "local": false,
+  "remote": {
+    "urls": ["https://*.udemy.com/*"]
+  },
+  "webviews": ["engine-a"],
+  "permissions": []
+}

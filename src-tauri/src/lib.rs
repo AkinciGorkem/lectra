@@ -2,6 +2,7 @@ pub mod api;
 pub mod auth;
 pub mod db;
 pub mod error;
+pub mod player_bridge;
 pub mod sidecars;
 pub mod state;
 pub mod windowing;
@@ -60,7 +61,8 @@ pub fn run() {
             auth::list_accounts,
             auth::remove_account,
             api::complete_webview_fetch,
-            api::sync_account_library
+            api::sync_account_library,
+            player_bridge::mount_course_lecture
         ])
         .build(tauri::generate_context!())
     {
