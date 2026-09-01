@@ -1,3 +1,5 @@
+pub mod scripts;
+
 use std::path::Path;
 use std::sync::PoisonError;
 
@@ -273,6 +275,13 @@ fn unload_engine_a_child(app: &tauri::AppHandle) {
         return;
     };
 
+    if let Err(err) = child.eval(scripts::ENGINE_A_TEARDOWN_SNIPPET) {
+        tracing::warn!(
+            error = %err,
+            "failed to run Engine A media teardown script before unload"
+        );
+    }
+
     if let Ok(blank_url) = Url::parse("about:blank") {
         if let Err(err) = child.navigate(blank_url) {
             tracing::warn!(
@@ -300,6 +309,12 @@ fn mount_engine_a_child(
     cookies: &[CookieRecord],
 ) -> AppResult<()> {
     if let Some(existing) = app.get_webview(ENGINE_A_LABEL) {
+        if let Err(err) = existing.eval(scripts::ENGINE_A_TEARDOWN_SNIPPET) {
+            tracing::warn!(
+                error = %err,
+                "failed to run Engine A media teardown script before navigation"
+            );
+        }
         seed_child_webview_cookies(&existing, cookies, portal_subdomain);
         existing
             .navigate(lecture_url)
@@ -319,7 +334,8 @@ fn mount_engine_a_child(
 
     let profile_dir = state.data_dir.join("webviews").join(ENGINE_A_LABEL);
     let builder = WebviewBuilder::new(ENGINE_A_LABEL, WebviewUrl::External(lecture_url))
-        .data_directory(profile_dir);
+        .data_directory(profile_dir)
+        .initialization_script(scripts::ENGINE_A_INIT_SCRIPT);
 
     let child = main_window
         .add_child(builder, rect.clamped_position(), rect.clamped_size())
