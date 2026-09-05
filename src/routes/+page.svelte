@@ -3,9 +3,11 @@
 	import { emit } from '@tauri-apps/api/event';
 	import { BookOpen, MonitorPlay, NotebookPen } from 'lucide-svelte';
 	import AccountSwitcher from '../lib/components/library/AccountSwitcher.svelte';
+	import StageAnchor from '../lib/components/player/StageAnchor.svelte';
 	import Titlebar from '../lib/components/titlebar/Titlebar.svelte';
 	import { WEBVIEW_READY_EVENT, getWindowBackdropStatus } from '../lib/ipc';
 	import { accountsStore } from '../lib/state/accounts.svelte';
+	import { overlayStore } from '../lib/state/overlay.svelte';
 	import type { BackdropStatus } from '../lib/types';
 
 	const FALLBACK_BACKDROP: BackdropStatus = {
@@ -16,7 +18,6 @@
 	let backdrop = $state<BackdropStatus>(FALLBACK_BACKDROP);
 	let shortcutLocked = $state(false);
 	let pipActive = $state(false);
-	let overlayOpen = $state(false);
 
 	const backdropClass = $derived(backdrop.mica_applied ? 'mica-active' : 'mica-fallback');
 	const workspaceLabel = $derived(accountsStore.activeAccount?.label ?? 'Workspace');
@@ -55,7 +56,7 @@
 </script>
 
 <div
-	data-overlay-open={overlayOpen ? 'true' : 'false'}
+	data-overlay-open={overlayStore.hasActiveOverlay ? 'true' : 'false'}
 	class="flex h-screen w-screen flex-col overflow-hidden text-[var(--text-primary)] {backdropClass}"
 >
 	<Titlebar
@@ -72,7 +73,11 @@
 
 	<AccountSwitcher
 		onOverlayChange={(open) => {
-			overlayOpen = open;
+			if (open) {
+				overlayStore.openOverlay('account-modal');
+			} else {
+				overlayStore.closeOverlay('account-modal');
+			}
 		}}
 	/>
 
@@ -100,7 +105,7 @@
 				<MonitorPlay class="h-3.5 w-3.5 text-[var(--accent-primary)]" />
 				<span>Stage</span>
 			</div>
-			<div class="flex flex-1 flex-col items-center justify-center gap-3 p-8 text-center">
+			<StageAnchor class="relative flex min-h-0 flex-1 flex-col items-center justify-center gap-3 p-8 text-center">
 				<div class="fluent-card flex h-12 w-12 items-center justify-center rounded-xl">
 					<MonitorPlay class="h-5 w-5 text-[var(--accent-primary)]" />
 				</div>
@@ -110,7 +115,7 @@
 						Select a lesson once a course is synced to start watching and coding along.
 					</p>
 				</div>
-			</div>
+			</StageAnchor>
 		</section>
 
 		<aside class="flex min-h-0 flex-col bg-transparent">

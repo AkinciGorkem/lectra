@@ -31,6 +31,29 @@ export interface SyncProgress {
 	message: string;
 }
 
+export interface LogicalRect {
+	x: number;
+	y: number;
+	width: number;
+	height: number;
+}
+
+export type PlaybackEngine = 'engine_a' | 'engine_b';
+
+export interface MountedLectureDto {
+	lecture_id: number;
+	course_id: number;
+	title: string;
+	asset_type: string;
+	engine: PlaybackEngine;
+	is_drm_protected: boolean;
+	local_video_path: string | null;
+	lecture_url: string;
+	last_position_sec: number;
+	duration_sec: number;
+	force_h264: boolean;
+}
+
 export function isAppErrorPayload(value: unknown): value is AppErrorPayload {
 	if (typeof value !== 'object' || value === null) {
 		return false;

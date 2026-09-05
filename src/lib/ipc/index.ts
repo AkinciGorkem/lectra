@@ -1,5 +1,12 @@
 import { Channel, invoke } from '@tauri-apps/api/core';
-import type { AccountDto, AccountType, BackdropStatus, SyncProgress } from '../types';
+import type {
+	AccountDto,
+	AccountType,
+	BackdropStatus,
+	LogicalRect,
+	MountedLectureDto,
+	SyncProgress
+} from '../types';
 
 export const WEBVIEW_READY_EVENT = 'lectra://webview-ready';
 export const ACCOUNT_AUTHENTICATED_EVENT = 'lectra://account-authenticated';
@@ -40,4 +47,24 @@ export function syncAccountLibrary(
 		accountId,
 		onProgress: channel
 	});
+}
+
+export function mountCourseLecture(
+	lectureId: number,
+	rect: LogicalRect,
+	forceH264 = false
+): Promise<MountedLectureDto> {
+	return invoke<MountedLectureDto>('mount_course_lecture', {
+		lectureId,
+		rect,
+		forceH264
+	});
+}
+
+export function resizeChildPlayer(rect: LogicalRect): Promise<void> {
+	return invoke<void>('resize_child_player', { rect });
+}
+
+export function setChildPlayerVisibility(visible: boolean): Promise<void> {
+	return invoke<void>('set_child_player_visibility', { visible });
 }

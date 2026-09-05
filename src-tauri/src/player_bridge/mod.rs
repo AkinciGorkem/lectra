@@ -87,11 +87,45 @@ pub struct MountedLectureDto {
     pub force_h264: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChildVisibilityAction {
+    Show,
+    Hide,
+    NoOp,
+}
+
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ActivePlayerState {
     pub mounted: Option<MountedLectureDto>,
     pub rect: Option<LogicalRect>,
     pub engine_a_visible: bool,
+}
+
+impl ActivePlayerState {
+    pub fn active_engine(&self) -> Option<PlaybackEngine> {
+        self.mounted.as_ref().map(|lecture| lecture.engine)
+    }
+
+    pub fn update_bounds(&mut self, rect: LogicalRect) -> AppResult<()> {
+        rect.validate()?;
+        self.rect = Some(rect);
+        Ok(())
+    }
+
+    fn apply_visibility(&mut self, visible: bool) -> ChildVisibilityAction {
+        if visible {
+            if self.active_engine() == Some(PlaybackEngine::EngineA) {
+                self.engine_a_visible = true;
+                ChildVisibilityAction::Show
+            } else {
+                self.engine_a_visible = false;
+                ChildVisibilityAction::NoOp
+            }
+        } else {
+            self.engine_a_visible = false;
+            ChildVisibilityAction::Hide
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -443,6 +477,52 @@ pub async fn mount_course_lecture(
     Ok(dto)
 }
 
+#[tauri::command]
+pub async fn resize_child_player(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    rect: LogicalRect,
+) -> AppResult<()> {
+    {
+        let mut player = state.player.write().unwrap_or_else(PoisonError::into_inner);
+        player.update_bounds(rect)?;
+    }
+
+    if let Some(child) = app.get_webview(ENGINE_A_LABEL) {
+        child
+            .set_bounds(rect.to_tauri_rect())
+            .map_err(|err| AppError::Windowing(format!("failed to resize Engine A: {err}")))?;
+    }
+
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn set_child_player_visibility(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    visible: bool,
+) -> AppResult<()> {
+    let action = {
+        let mut player = state.player.write().unwrap_or_else(PoisonError::into_inner);
+        player.apply_visibility(visible)
+    };
+
+    if let Some(child) = app.get_webview(ENGINE_A_LABEL) {
+        match action {
+            ChildVisibilityAction::Show => child
+                .show()
+                .map_err(|err| AppError::Windowing(format!("failed to show Engine A: {err}")))?,
+            ChildVisibilityAction::Hide => child
+                .hide()
+                .map_err(|err| AppError::Windowing(format!("failed to hide Engine A: {err}")))?,
+            ChildVisibilityAction::NoOp => {}
+        }
+    }
+
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
@@ -767,5 +847,79 @@ mod tests {
             ),
             PlaybackEngine::EngineA
         );
+    }
+
+    fn sample_mounted_lecture(engine: PlaybackEngine) -> MountedLectureDto {
+        MountedLectureDto {
+            lecture_id: 42,
+            course_id: 7,
+            title: "Sample Lecture".to_string(),
+            asset_type: "Video".to_string(),
+            engine,
+            is_drm_protected: engine == PlaybackEngine::EngineA,
+            local_video_path: (engine == PlaybackEngine::EngineB)
+                .then(|| "offline/42.mp4".to_string()),
+            lecture_url: "https://www.udemy.com/course/7/learn/lecture/42".to_string(),
+            last_position_sec: 0,
+            duration_sec: 300,
+            force_h264: false,
+        }
+    }
+
+    #[test]
+    fn active_player_state_persists_valid_bounds_and_preserves_last_rect_on_error() {
+        let mut player = ActivePlayerState::default();
+        assert_eq!(player.rect, None);
+
+        let initial = LogicalRect {
+            x: 260.0,
+            y: 72.0,
+            width: 900.0,
+            height: 600.0,
+        };
+        player.update_bounds(initial).unwrap();
+        assert_eq!(player.rect, Some(initial));
+
+        let invalid = LogicalRect {
+            x: 260.0,
+            y: 72.0,
+            width: -10.0,
+            height: 600.0,
+        };
+        let err = player.update_bounds(invalid).unwrap_err();
+        assert_eq!(err.code(), "INVALID_INPUT");
+        assert_eq!(player.rect, Some(initial));
+
+        let resized = LogicalRect {
+            x: 260.0,
+            y: 72.0,
+            width: 1120.0,
+            height: 740.0,
+        };
+        player.update_bounds(resized).unwrap();
+        assert_eq!(player.rect, Some(resized));
+    }
+
+    #[test]
+    fn active_player_state_visibility_ignores_show_unless_engine_a_is_active() {
+        let mut player = ActivePlayerState::default();
+
+        assert_eq!(player.apply_visibility(true), ChildVisibilityAction::NoOp);
+        assert!(!player.engine_a_visible);
+        assert_eq!(player.apply_visibility(false), ChildVisibilityAction::Hide);
+        assert!(!player.engine_a_visible);
+
+        player.mounted = Some(sample_mounted_lecture(PlaybackEngine::EngineA));
+        assert_eq!(player.apply_visibility(false), ChildVisibilityAction::Hide);
+        assert!(!player.engine_a_visible);
+        assert_eq!(player.apply_visibility(true), ChildVisibilityAction::Show);
+        assert!(player.engine_a_visible);
+
+        player.mounted = Some(sample_mounted_lecture(PlaybackEngine::EngineB));
+        player.engine_a_visible = false;
+        assert_eq!(player.apply_visibility(true), ChildVisibilityAction::NoOp);
+        assert!(!player.engine_a_visible);
+        assert_eq!(player.apply_visibility(false), ChildVisibilityAction::Hide);
+        assert!(!player.engine_a_visible);
     }
 }

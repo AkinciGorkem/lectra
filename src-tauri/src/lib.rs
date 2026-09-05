@@ -62,7 +62,9 @@ pub fn run() {
             auth::remove_account,
             api::complete_webview_fetch,
             api::sync_account_library,
-            player_bridge::mount_course_lecture
+            player_bridge::mount_course_lecture,
+            player_bridge::resize_child_player,
+            player_bridge::set_child_player_visibility
         ])
         .build(tauri::generate_context!())
     {
