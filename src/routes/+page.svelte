@@ -1,9 +1,9 @@
 <script lang="ts">
 	import { isTauri } from '@tauri-apps/api/core';
 	import { emit } from '@tauri-apps/api/event';
-	import { BookOpen, MonitorPlay, NotebookPen } from 'lucide-svelte';
+	import { BookOpen, NotebookPen } from 'lucide-svelte';
 	import AccountSwitcher from '../lib/components/library/AccountSwitcher.svelte';
-	import StageAnchor from '../lib/components/player/StageAnchor.svelte';
+	import PlayerStage from '../lib/components/player/PlayerStage.svelte';
 	import Titlebar from '../lib/components/titlebar/Titlebar.svelte';
 	import { WEBVIEW_READY_EVENT, getWindowBackdropStatus } from '../lib/ipc';
 	import { accountsStore } from '../lib/state/accounts.svelte';
@@ -101,21 +101,7 @@
 		</aside>
 
 		<section class="fluent-surface-base flex min-h-0 flex-col">
-			<div class="flex items-center gap-2 border-b border-[var(--border-subtle)] px-4 py-3 text-xs font-medium tracking-wide text-[var(--text-secondary)] uppercase">
-				<MonitorPlay class="h-3.5 w-3.5 text-[var(--accent-primary)]" />
-				<span>Stage</span>
-			</div>
-			<StageAnchor class="relative flex min-h-0 flex-1 flex-col items-center justify-center gap-3 p-8 text-center">
-				<div class="fluent-card flex h-12 w-12 items-center justify-center rounded-xl">
-					<MonitorPlay class="h-5 w-5 text-[var(--accent-primary)]" />
-				</div>
-				<div class="max-w-sm space-y-1">
-					<h1 class="text-base font-semibold text-[var(--text-primary)]">Ready for your next lesson</h1>
-					<p class="text-xs leading-relaxed text-[var(--text-secondary)]">
-						Select a lesson once a course is synced to start watching and coding along.
-					</p>
-				</div>
-			</StageAnchor>
+			<PlayerStage />
 		</section>
 
 		<aside class="flex min-h-0 flex-col bg-transparent">

@@ -5,11 +5,14 @@ import type {
 	BackdropStatus,
 	LogicalRect,
 	MountedLectureDto,
+	PlaybackTickResult,
+	PlayerAction,
 	SyncProgress
 } from '../types';
 
 export const WEBVIEW_READY_EVENT = 'lectra://webview-ready';
 export const ACCOUNT_AUTHENTICATED_EVENT = 'lectra://account-authenticated';
+export const PLAYER_CONTROL_EVENT = 'lectra://player-control';
 
 export interface OpenLoginWebviewArgs {
 	label: string;
@@ -67,4 +70,20 @@ export function resizeChildPlayer(rect: LogicalRect): Promise<void> {
 
 export function setChildPlayerVisibility(visible: boolean): Promise<void> {
 	return invoke<void>('set_child_player_visibility', { visible });
+}
+
+export function playerControl(action: PlayerAction): Promise<void> {
+	return invoke<void>('player_control', { action });
+}
+
+export function recordPlaybackTick(
+	lectureId: number,
+	positionSec: number,
+	deltaWatchedSec: number
+): Promise<PlaybackTickResult> {
+	return invoke<PlaybackTickResult>('record_playback_tick', {
+		lectureId,
+		positionSec,
+		deltaWatchedSec
+	});
 }

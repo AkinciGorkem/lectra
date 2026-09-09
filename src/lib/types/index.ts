@@ -54,6 +54,25 @@ export interface MountedLectureDto {
 	force_h264: boolean;
 }
 
+export type PlayerAction =
+	| { kind: 'play' }
+	| { kind: 'pause' }
+	| { kind: 'toggle_play' }
+	| { kind: 'seek'; position_sec: number }
+	| { kind: 'seek_relative'; delta_sec: number }
+	| { kind: 'set_rate'; rate: number }
+	| { kind: 'set_volume'; volume: number }
+	| { kind: 'toggle_mute' }
+	| { kind: 'set_loop'; start_sec: number | null; end_sec: number | null };
+
+export interface PlaybackTickResult {
+	lecture_id: number;
+	position_sec: number;
+	is_completed: boolean;
+	completion_ratio: number;
+	today_watched_seconds: number;
+}
+
 export function isAppErrorPayload(value: unknown): value is AppErrorPayload {
 	if (typeof value !== 'object' || value === null) {
 		return false;

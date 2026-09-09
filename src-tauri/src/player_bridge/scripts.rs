@@ -1,3 +1,5 @@
+use super::PlayerAction;
+
 pub const ENGINE_A_INIT_SCRIPT: &str = r#"(() => {
   if (window.__lectraScrubberInstalled) {
     return;
@@ -248,6 +250,51 @@ pub const ENGINE_A_TEARDOWN_SNIPPET: &str = r#"(() => {
 })();
 "#;
 
+const ENGINE_A_ACTIVE_VIDEO_PRELUDE: &str = r#"const videos = Array.from(document.querySelectorAll('video'));
+  if (videos.length === 0) {
+    return;
+  }
+  let video = null;
+  for (let i = videos.length - 1; i >= 0; i -= 1) {
+    const candidate = videos[i];
+    if (!candidate.isConnected) {
+      continue;
+    }
+    const rect = candidate.getBoundingClientRect();
+    if (rect.width > 0 && rect.height > 0) {
+      video = candidate;
+      break;
+    }
+  }
+  if (!video) {
+    video = videos[videos.length - 1];
+  }"#;
+
+pub fn build_engine_a_control_script(action: &PlayerAction) -> Option<String> {
+    let command = match *action {
+        PlayerAction::Play => "void video.play?.()?.catch?.(() => {});".to_string(),
+        PlayerAction::Pause => "video.pause();".to_string(),
+        PlayerAction::TogglePlay => {
+            "if (video.paused) { void video.play?.()?.catch?.(() => {}); } else { video.pause(); }"
+                .to_string()
+        }
+        PlayerAction::Seek { position_sec } => format!(
+            "const limit = Number.isFinite(video.duration) ? video.duration : Infinity; video.currentTime = Math.min(Math.max(0, {position_sec}), limit);"
+        ),
+        PlayerAction::SeekRelative { delta_sec } => format!(
+            "const limit = Number.isFinite(video.duration) ? video.duration : Infinity; video.currentTime = Math.min(Math.max(0, (video.currentTime || 0) + ({delta_sec})), limit);"
+        ),
+        PlayerAction::SetRate { rate } => format!("video.playbackRate = {rate};"),
+        PlayerAction::SetVolume { volume } => format!("video.volume = {volume};"),
+        PlayerAction::ToggleMute => "video.muted = !video.muted;".to_string(),
+        PlayerAction::SetLoop { .. } => return None,
+    };
+
+    Some(format!(
+        "(() => {{\n  {ENGINE_A_ACTIVE_VIDEO_PRELUDE}\n  try {{\n    {command}\n  }} catch (_) {{}}\n}})();"
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -401,5 +448,48 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn control_scripts_cover_all_video_actions_with_balanced_delimiters() {
+        let actions = [
+            (PlayerAction::Play, "video.play"),
+            (PlayerAction::Pause, "video.pause()"),
+            (PlayerAction::TogglePlay, "video.paused"),
+            (
+                PlayerAction::Seek { position_sec: 42.5 },
+                "video.currentTime",
+            ),
+            (
+                PlayerAction::SeekRelative { delta_sec: -5.0 },
+                "video.currentTime",
+            ),
+            (
+                PlayerAction::SetRate { rate: 1.75 },
+                "video.playbackRate = 1.75",
+            ),
+            (
+                PlayerAction::SetVolume { volume: 0.6 },
+                "video.volume = 0.6",
+            ),
+            (PlayerAction::ToggleMute, "video.muted = !video.muted"),
+        ];
+
+        for (action, expected_token) in actions {
+            let script = build_engine_a_control_script(&action).unwrap();
+            let trimmed = script.trim();
+            assert!(trimmed.starts_with("(() => {"));
+            assert!(trimmed.ends_with("})();"));
+            assert!(has_balanced_js_delimiters(&script));
+            assert!(script.contains(expected_token));
+            assert!(!script.contains("eval("));
+            assert!(!script.contains("console.log"));
+        }
+
+        assert!(build_engine_a_control_script(&PlayerAction::SetLoop {
+            start_sec: Some(10.0),
+            end_sec: Some(20.0),
+        })
+        .is_none());
     }
 }

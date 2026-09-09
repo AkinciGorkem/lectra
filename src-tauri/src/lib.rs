@@ -64,7 +64,9 @@ pub fn run() {
             api::sync_account_library,
             player_bridge::mount_course_lecture,
             player_bridge::resize_child_player,
-            player_bridge::set_child_player_visibility
+            player_bridge::set_child_player_visibility,
+            player_bridge::player_control,
+            player_bridge::record_playback_tick
         ])
         .build(tauri::generate_context!())
     {
