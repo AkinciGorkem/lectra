@@ -18,11 +18,29 @@
 		X
 	} from 'lucide-svelte';
 	import { PLAYER_CONTROL_EVENT } from '../../ipc';
+	import { overlayStore } from '../../state/overlay.svelte';
 	import { playerStore } from '../../state/player.svelte';
 	import type { LogicalRect, PlayerAction } from '../../types';
 	import StageAnchor from './StageAnchor.svelte';
 
 	const MAX_NATURAL_DELTA_SEC = 10;
+	const INTERACTIVE_TAGS = new Set(['INPUT', 'TEXTAREA', 'SELECT', 'BUTTON', 'A']);
+
+	function isInteractiveOrEditorTarget(target: EventTarget | null): boolean {
+		const el =
+			target instanceof HTMLElement
+				? target
+				: document.activeElement instanceof HTMLElement
+					? document.activeElement
+					: null;
+		if (!el) {
+			return false;
+		}
+		if (INTERACTIVE_TAGS.has(el.tagName) || el.isContentEditable) {
+			return true;
+		}
+		return el.closest('.note-editor, .command-palette, [role="dialog"], [contenteditable="true"]') !== null;
+	}
 
 	let videoEl = $state<HTMLVideoElement | null>(null);
 	let lastObservedTimeSec: number | null = null;
@@ -206,6 +224,30 @@
 		return () => {
 			disposed = true;
 			unlisten?.();
+		};
+	});
+
+	$effect(() => {
+		const onKeyDown = (event: KeyboardEvent): void => {
+			if (
+				event.code !== 'Space' ||
+				event.repeat ||
+				event.ctrlKey ||
+				event.altKey ||
+				event.metaKey ||
+				!playerStore.mounted ||
+				overlayStore.hasActiveOverlay ||
+				isInteractiveOrEditorTarget(event.target)
+			) {
+				return;
+			}
+			event.preventDefault();
+			void playerStore.togglePlay();
+		};
+
+		window.addEventListener('keydown', onKeyDown);
+		return () => {
+			window.removeEventListener('keydown', onKeyDown);
 		};
 	});
 
