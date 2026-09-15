@@ -4,6 +4,7 @@ pub mod db;
 pub mod error;
 pub mod player_bridge;
 pub mod sidecars;
+pub mod smtc;
 pub mod state;
 pub mod windowing;
 
@@ -47,6 +48,8 @@ pub fn run() {
                 "Lectra application state initialized"
             );
             app.manage(state);
+            smtc::init_smtc(app.handle());
+            smtc::register_global_media_shortcuts(app.handle());
             windowing::init_system_tray(app.handle())?;
             let startup_prefs = windowing::StartupPrefs::load(app.handle());
             windowing::register_deferred_tray_hide(
@@ -66,7 +69,8 @@ pub fn run() {
             player_bridge::resize_child_player,
             player_bridge::set_child_player_visibility,
             player_bridge::player_control,
-            player_bridge::record_playback_tick
+            player_bridge::record_playback_tick,
+            smtc::set_shortcut_lock
         ])
         .build(tauri::generate_context!())
     {

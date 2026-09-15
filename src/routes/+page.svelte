@@ -1,11 +1,16 @@
 <script lang="ts">
 	import { isTauri } from '@tauri-apps/api/core';
-	import { emit } from '@tauri-apps/api/event';
+	import { emit, listen, type UnlistenFn } from '@tauri-apps/api/event';
 	import { BookOpen, NotebookPen } from 'lucide-svelte';
 	import AccountSwitcher from '../lib/components/library/AccountSwitcher.svelte';
 	import PlayerStage from '../lib/components/player/PlayerStage.svelte';
 	import Titlebar from '../lib/components/titlebar/Titlebar.svelte';
-	import { WEBVIEW_READY_EVENT, getWindowBackdropStatus } from '../lib/ipc';
+	import {
+		SHORTCUT_LOCK_CHANGED_EVENT,
+		WEBVIEW_READY_EVENT,
+		getWindowBackdropStatus,
+		setShortcutLock
+	} from '../lib/ipc';
 	import { accountsStore } from '../lib/state/accounts.svelte';
 	import { overlayStore } from '../lib/state/overlay.svelte';
 	import type { BackdropStatus } from '../lib/types';
@@ -28,6 +33,7 @@
 		}
 
 		let active = true;
+		let unlistenShortcutLock: UnlistenFn | null = null;
 
 		async function initializeWorkspace() {
 			try {
@@ -46,13 +52,41 @@
 			}
 		}
 
+		void listen<boolean>(SHORTCUT_LOCK_CHANGED_EVENT, (event) => {
+			if (active) {
+				shortcutLocked = event.payload;
+			}
+		})
+			.then((fn) => {
+				if (active) {
+					unlistenShortcutLock = fn;
+				} else {
+					fn();
+				}
+			})
+			.catch(() => undefined);
+
 		void initializeWorkspace();
 		void emit(WEBVIEW_READY_EVENT);
 
 		return () => {
 			active = false;
+			unlistenShortcutLock?.();
 		};
 	});
+
+	async function handleToggleShortcutLock(): Promise<void> {
+		const nextLocked = !shortcutLocked;
+		shortcutLocked = nextLocked;
+		if (!isTauri()) {
+			return;
+		}
+		try {
+			shortcutLocked = await setShortcutLock(nextLocked);
+		} catch {
+			shortcutLocked = !nextLocked;
+		}
+	}
 </script>
 
 <div
@@ -64,7 +98,7 @@
 		{shortcutLocked}
 		{pipActive}
 		onToggleShortcutLock={() => {
-			shortcutLocked = !shortcutLocked;
+			void handleToggleShortcutLock();
 		}}
 		onTogglePip={() => {
 			pipActive = !pipActive;

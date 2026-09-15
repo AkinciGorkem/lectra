@@ -13,6 +13,8 @@ import type {
 export const WEBVIEW_READY_EVENT = 'lectra://webview-ready';
 export const ACCOUNT_AUTHENTICATED_EVENT = 'lectra://account-authenticated';
 export const PLAYER_CONTROL_EVENT = 'lectra://player-control';
+export const SMTC_COMMAND_EVENT = 'lectra://smtc-command';
+export const SHORTCUT_LOCK_CHANGED_EVENT = 'lectra://shortcut-lock-changed';
 
 export interface OpenLoginWebviewArgs {
 	label: string;
@@ -86,4 +88,8 @@ export function recordPlaybackTick(
 		positionSec,
 		deltaWatchedSec
 	});
+}
+
+export function setShortcutLock(locked: boolean): Promise<boolean> {
+	return invoke<boolean>('set_shortcut_lock', { locked });
 }

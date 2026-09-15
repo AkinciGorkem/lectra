@@ -16,6 +16,7 @@ use url::Url;
 use crate::auth::{self, CookieRecord};
 use crate::db::Database;
 use crate::error::{AppError, AppResult};
+use crate::smtc::{self, SmtcMetadata};
 use crate::state::AppState;
 
 pub const ENGINE_A_LABEL: &str = "engine-a";
@@ -235,6 +236,7 @@ impl ActivePlayerState {
 struct LectureMountContext {
     lecture_id: i64,
     course_id: i64,
+    course_title: String,
     account_id: String,
     title: String,
     asset_type: String,
@@ -309,6 +311,7 @@ fn load_lecture_mount_context(db: &Database, lecture_id: i64) -> AppResult<Lectu
             .query_row(
                 "SELECT l.id,
                         l.course_id,
+                        c.title,
                         l.account_id,
                         l.title,
                         l.asset_type,
@@ -328,21 +331,22 @@ fn load_lecture_mount_context(db: &Database, lecture_id: i64) -> AppResult<Lectu
                  WHERE l.id = ?1",
                 params![lecture_id],
                 |row| {
-                    let lecture_drm: i64 = row.get(7)?;
-                    let course_drm: i64 = row.get(10)?;
+                    let lecture_drm: i64 = row.get(8)?;
+                    let course_drm: i64 = row.get(11)?;
                     Ok(LectureMountContext {
                         lecture_id: row.get(0)?,
                         course_id: row.get(1)?,
-                        account_id: row.get(2)?,
-                        title: row.get(3)?,
-                        asset_type: row.get(4)?,
-                        duration_sec: row.get(5)?,
-                        last_position_sec: row.get(6)?,
+                        course_title: row.get(2)?,
+                        account_id: row.get(3)?,
+                        title: row.get(4)?,
+                        asset_type: row.get(5)?,
+                        duration_sec: row.get(6)?,
+                        last_position_sec: row.get(7)?,
                         is_drm_protected: lecture_drm != 0 || course_drm != 0,
-                        offline_status: row.get(8)?,
-                        local_video_path: row.get(9)?,
-                        portal_subdomain: row.get(11)?,
-                        keyring_service_key: row.get(12)?,
+                        offline_status: row.get(9)?,
+                        local_video_path: row.get(10)?,
+                        portal_subdomain: row.get(12)?,
+                        keyring_service_key: row.get(13)?,
                     })
                 },
             )
@@ -577,6 +581,15 @@ pub async fn mount_course_lecture(
         player.engine_a_visible = engine_a_visible;
     }
 
+    smtc::update_app_smtc_metadata(
+        &app,
+        &SmtcMetadata {
+            title: dto.title.clone(),
+            subtitle: context.course_title,
+            is_playing: false,
+        },
+    );
+
     Ok(dto)
 }
 
@@ -729,11 +742,10 @@ pub fn record_playback_tick_in_db(
     })
 }
 
-#[tauri::command]
-pub async fn player_control(
-    app: tauri::AppHandle,
-    state: tauri::State<'_, AppState>,
-    action: PlayerAction,
+pub fn dispatch_player_action(
+    app: &tauri::AppHandle,
+    state: &AppState,
+    action: &PlayerAction,
 ) -> AppResult<()> {
     action.validate()?;
 
@@ -745,7 +757,7 @@ pub async fn player_control(
 
     if active_engine == Some(PlaybackEngine::EngineA) {
         if let Some(child) = app.get_webview(ENGINE_A_LABEL) {
-            if let Some(script) = scripts::build_engine_a_control_script(&action) {
+            if let Some(script) = scripts::build_engine_a_control_script(action) {
                 child.eval(&script).map_err(|err| {
                     AppError::Windowing(format!("failed to control Engine A playback: {err}"))
                 })?;
@@ -753,8 +765,10 @@ pub async fn player_control(
         }
     }
 
+    smtc::sync_app_smtc_playback_action(app, action);
+
     for target in ["main", "pip"] {
-        if let Err(err) = app.emit_to(target, PLAYER_CONTROL_EVENT, &action) {
+        if let Err(err) = app.emit_to(target, PLAYER_CONTROL_EVENT, action) {
             tracing::warn!(
                 target,
                 error = %err,
@@ -764,6 +778,15 @@ pub async fn player_control(
     }
 
     Ok(())
+}
+
+#[tauri::command]
+pub async fn player_control(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    action: PlayerAction,
+) -> AppResult<()> {
+    dispatch_player_action(&app, &state, &action)
 }
 
 #[tauri::command]
