@@ -15,6 +15,11 @@ export const ACCOUNT_AUTHENTICATED_EVENT = 'lectra://account-authenticated';
 export const PLAYER_CONTROL_EVENT = 'lectra://player-control';
 export const SMTC_COMMAND_EVENT = 'lectra://smtc-command';
 export const SHORTCUT_LOCK_CHANGED_EVENT = 'lectra://shortcut-lock-changed';
+export const PIP_HOVER_EVENT = 'lectra://pip-hover';
+export const PIP_STATE_EVENT = 'lectra://pip-state';
+export const PIP_SYNC_EVENT = 'lectra://pip-sync';
+export const PIP_READY_EVENT = 'lectra://pip-ready';
+export const TRAY_TOGGLE_PIP_EVENT = 'lectra://tray-toggle-pip';
 
 export interface OpenLoginWebviewArgs {
 	label: string;
@@ -92,4 +97,8 @@ export function recordPlaybackTick(
 
 export function setShortcutLock(locked: boolean): Promise<boolean> {
 	return invoke<boolean>('set_shortcut_lock', { locked });
+}
+
+export function togglePipMode(enabled: boolean): Promise<boolean> {
+	return invoke<boolean>('toggle_pip_mode', { enabled });
 }

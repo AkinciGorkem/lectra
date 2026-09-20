@@ -2,6 +2,7 @@ pub mod api;
 pub mod auth;
 pub mod db;
 pub mod error;
+pub mod pip;
 pub mod player_bridge;
 pub mod sidecars;
 pub mod smtc;
@@ -70,7 +71,8 @@ pub fn run() {
             player_bridge::set_child_player_visibility,
             player_bridge::player_control,
             player_bridge::record_playback_tick,
-            smtc::set_shortcut_lock
+            smtc::set_shortcut_lock,
+            pip::toggle_pip_mode
         ])
         .build(tauri::generate_context!())
     {

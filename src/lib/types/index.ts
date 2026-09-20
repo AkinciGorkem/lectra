@@ -73,6 +73,19 @@ export interface PlaybackTickResult {
 	today_watched_seconds: number;
 }
 
+export interface PipHoverPayload {
+	interactive: boolean;
+	opacity: number;
+}
+
+export interface PipPlaybackSnapshot {
+	mounted: MountedLectureDto | null;
+	isPlaying: boolean;
+	currentTimeSec: number;
+	durationSec: number;
+	playbackRate: number;
+}
+
 export function isAppErrorPayload(value: unknown): value is AppErrorPayload {
 	if (typeof value !== 'object' || value === null) {
 		return false;
