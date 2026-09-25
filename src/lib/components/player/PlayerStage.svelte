@@ -1,30 +1,31 @@
 <script lang="ts">
 	import { convertFileSrc, isTauri } from '@tauri-apps/api/core';
 	import { listen, type UnlistenFn } from '@tauri-apps/api/event';
-	import {
-		Film,
-		HardDrive,
-		MonitorPlay,
-		Pause,
-		Play,
-		Repeat,
-		RotateCcw,
-		ShieldCheck,
-		SkipBack,
-		SkipForward,
-		TriangleAlert,
-		Volume2,
-		VolumeX,
-		X
-	} from 'lucide-svelte';
+	import { HardDrive, MonitorPlay, ShieldCheck, TriangleAlert, X } from 'lucide-svelte';
 	import { PLAYER_CONTROL_EVENT } from '../../ipc';
 	import { overlayStore } from '../../state/overlay.svelte';
 	import { playerStore } from '../../state/player.svelte';
 	import type { LogicalRect, PlayerAction } from '../../types';
+	import DualSubtitleStrip from './DualSubtitleStrip.svelte';
 	import StageAnchor from './StageAnchor.svelte';
+	import TransportBar from './TransportBar.svelte';
+
+	interface PlayerStageProps {
+		primarySubtitle?: string | null;
+		secondarySubtitle?: string | null;
+		primaryLang?: string;
+		secondaryLang?: string;
+	}
 
 	const MAX_NATURAL_DELTA_SEC = 10;
 	const INTERACTIVE_TAGS = new Set(['INPUT', 'TEXTAREA', 'SELECT', 'BUTTON', 'A']);
+
+	let {
+		primarySubtitle = null,
+		secondarySubtitle = null,
+		primaryLang = 'EN',
+		secondaryLang
+	}: PlayerStageProps = $props();
 
 	function isInteractiveOrEditorTarget(target: EventTarget | null): boolean {
 		const el =
@@ -43,6 +44,7 @@
 	}
 
 	let videoEl = $state<HTMLVideoElement | null>(null);
+	let subtitlesVisible = $state(true);
 	let lastObservedTimeSec: number | null = null;
 
 	const mounted = $derived(playerStore.mounted);
@@ -53,21 +55,6 @@
 			? convertFileSrc(mounted.local_video_path)
 			: null
 	);
-
-	function formatTime(sec: number): string {
-		if (!Number.isFinite(sec) || sec <= 0) {
-			return '0:00';
-		}
-		const totalSeconds = Math.floor(sec);
-		const hours = Math.floor(totalSeconds / 3600);
-		const minutes = Math.floor((totalSeconds % 3600) / 60);
-		const seconds = totalSeconds % 60;
-		const paddedSec = String(seconds).padStart(2, '0');
-		if (hours > 0) {
-			return `${hours}:${String(minutes).padStart(2, '0')}:${paddedSec}`;
-		}
-		return `${minutes}:${paddedSec}`;
-	}
 
 	function measureStageRect(): LogicalRect {
 		const el = document.getElementById('player-stage-anchor');
@@ -313,34 +300,22 @@
 		);
 	}
 
-	function handleRateSelect(event: Event): void {
-		const target = event.currentTarget;
-		if (target instanceof HTMLSelectElement) {
-			const parsed = Number(target.value);
-			if (Number.isFinite(parsed)) {
-				void playerStore.setRate(parsed);
-			}
-		}
-	}
-
-	function handleSeekInput(event: Event): void {
-		const target = event.currentTarget;
-		if (target instanceof HTMLInputElement) {
-			const parsed = Number(target.value);
-			if (Number.isFinite(parsed)) {
-				void playerStore.seekTo(parsed);
-			}
-		}
-	}
-
 	function handleToggleForceH264(): void {
 		void playerStore.toggleForceH264(measureStageRect());
 	}
+
+	function toggleSubtitles(): void {
+		subtitlesVisible = !subtitlesVisible;
+	}
 </script>
 
-<div class="flex min-h-0 flex-1 flex-col">
-	<div class="flex items-center justify-between gap-2 border-b border-[var(--border-subtle)] px-4 py-2.5">
-		<div class="flex min-w-0 items-center gap-2 text-xs font-medium tracking-wide text-[var(--text-secondary)]">
+<div class="flex h-full min-h-0 flex-1 flex-col">
+	<div
+		class="flex shrink-0 items-center justify-between gap-2 border-b border-[var(--border-subtle)] px-4 py-2.5"
+	>
+		<div
+			class="flex min-w-0 items-center gap-2 text-xs font-medium tracking-wide text-[var(--text-secondary)]"
+		>
 			<MonitorPlay class="h-3.5 w-3.5 shrink-0 text-[var(--accent-primary)]" />
 			<span class={mounted ? 'truncate normal-case text-[var(--text-primary)]' : 'uppercase'}>
 				{mounted ? mounted.title : 'Stage'}
@@ -358,32 +333,20 @@
 					<span>{mounted.is_drm_protected ? 'DRM · Live WebView' : 'Live WebView'}</span>
 				</span>
 			{:else if isEngineB}
-				<span class="inline-flex items-center gap-1 rounded-[5px] border border-[var(--accent-primary)]/35 bg-[var(--accent-subtle)] px-2 py-0.5 text-[11px] font-medium text-[var(--accent-primary)]">
+				<span
+					class="inline-flex items-center gap-1 rounded-[5px] border border-[var(--accent-primary)]/35 bg-[var(--accent-subtle)] px-2 py-0.5 text-[11px] font-medium text-[var(--accent-primary)]"
+				>
 					<HardDrive class="h-3 w-3" />
 					<span>Offline · Engine B</span>
 				</span>
 			{/if}
-
-			<button
-				type="button"
-				aria-pressed={playerStore.forceH264}
-				disabled={playerStore.mounting}
-				onclick={handleToggleForceH264}
-				title="Force H.264 stream / codec compatibility mode"
-				class="inline-flex h-6 items-center gap-1 rounded-[5px] border px-2 text-[11px] font-medium transition-colors disabled:opacity-50 {playerStore.forceH264
-					? 'border-[var(--accent-primary)]/45 bg-[var(--accent-subtle)] text-[var(--accent-primary)]'
-					: 'border-[var(--border-subtle)] bg-[var(--surface-elevated)] text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]'}"
-			>
-				<Film class="h-3 w-3" />
-				<span>H.264</span>
-			</button>
 		</div>
 	</div>
 
 	{#if playerStore.errorMessage}
 		<div
 			role="alert"
-			class="flex items-center justify-between gap-2 border-b border-[var(--status-danger-border)] bg-[var(--status-danger-bg)] px-3 py-1.5 text-xs text-[var(--status-danger)]"
+			class="flex shrink-0 items-center justify-between gap-2 border-b border-[var(--status-danger-border)] bg-[var(--status-danger-bg)] px-3 py-1.5 text-xs text-[var(--status-danger)]"
 		>
 			<div class="flex min-w-0 items-center gap-2">
 				<TriangleAlert class="h-3.5 w-3.5 shrink-0" />
@@ -401,7 +364,7 @@
 	{/if}
 
 	<StageAnchor
-		class="relative flex min-h-0 flex-1 flex-col items-center justify-center overflow-hidden {isEngineA
+		class="flex min-h-0 flex-1 flex-col items-center justify-center overflow-hidden {isEngineA
 			? 'bg-transparent'
 			: isEngineB
 				? 'bg-black'
@@ -430,7 +393,9 @@
 			<div class="pointer-events-none flex flex-col items-center gap-2 px-6 text-center opacity-70">
 				<ShieldCheck class="h-6 w-6 text-[var(--status-warning)]" />
 				<p class="text-xs font-medium text-[var(--text-primary)]">
-					{mounted.is_drm_protected ? 'Protected DRM stream active in Engine A' : 'Live stream active in Engine A'}
+					{mounted.is_drm_protected
+						? 'Protected DRM stream active in Engine A'
+						: 'Live stream active in Engine A'}
 				</p>
 			</div>
 		{:else}
@@ -446,131 +411,40 @@
 		{/if}
 	</StageAnchor>
 
-	{#if mounted}
-		<div class="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border-subtle)] bg-[var(--surface-elevated)] px-3 py-2 text-xs">
-			<div class="flex items-center gap-1.5">
-				<button
-					type="button"
-					onclick={() => void playerStore.togglePlay()}
-					aria-label={playerStore.isPlaying ? 'Pause' : 'Play'}
-					class="inline-flex h-7 w-7 items-center justify-center rounded-[6px] border border-[var(--border-subtle)] bg-[var(--surface-elevated-alt)] text-[var(--text-primary)] transition-colors hover:bg-[var(--surface-hover)]"
-				>
-					{#if playerStore.isPlaying}
-						<Pause class="h-3.5 w-3.5" />
-					{:else}
-						<Play class="h-3.5 w-3.5" />
-					{/if}
-				</button>
+	<DualSubtitleStrip
+		primaryText={primarySubtitle}
+		secondaryText={secondarySubtitle}
+		{primaryLang}
+		{secondaryLang}
+		visible={subtitlesVisible}
+		onToggleVisible={toggleSubtitles}
+	/>
 
-				<button
-					type="button"
-					onclick={() => void playerStore.seekBy(-5)}
-					aria-label="Seek back 5 seconds"
-					title="-5s"
-					class="inline-flex h-7 items-center gap-0.5 rounded-[6px] border border-[var(--border-subtle)] px-2 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]"
-				>
-					<SkipBack class="h-3 w-3" />
-					<span>5s</span>
-				</button>
-
-				<button
-					type="button"
-					onclick={() => void playerStore.seekBy(5)}
-					aria-label="Seek forward 5 seconds"
-					title="+5s"
-					class="inline-flex h-7 items-center gap-0.5 rounded-[6px] border border-[var(--border-subtle)] px-2 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]"
-				>
-					<span>5s</span>
-					<SkipForward class="h-3 w-3" />
-				</button>
-
-				<button
-					type="button"
-					onclick={() => void playerStore.toggleMute()}
-					aria-label={playerStore.muted ? 'Unmute' : 'Mute'}
-					class="inline-flex h-7 w-7 items-center justify-center rounded-[6px] border border-[var(--border-subtle)] text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]"
-				>
-					{#if playerStore.muted}
-						<VolumeX class="h-3.5 w-3.5" />
-					{:else}
-						<Volume2 class="h-3.5 w-3.5" />
-					{/if}
-				</button>
-			</div>
-
-			{#if isEngineB}
-				<div class="flex min-w-[140px] flex-1 items-center gap-2">
-					<span class="font-mono text-[11px] text-[var(--text-secondary)]">
-						{formatTime(playerStore.currentTimeSec)}
-					</span>
-					<input
-						type="range"
-						min={0}
-						max={Math.max(1, playerStore.durationSec)}
-						step={0.5}
-						value={playerStore.currentTimeSec}
-						oninput={handleSeekInput}
-						aria-label="Seek playback position"
-						class="h-1 flex-1 accent-[var(--accent-primary)]"
-					/>
-					<span class="font-mono text-[11px] text-[var(--text-muted)]">
-						{formatTime(playerStore.durationSec)}
-					</span>
-				</div>
-			{/if}
-
-			<div class="flex items-center gap-1.5">
-				<label class="inline-flex items-center gap-1 text-[11px] text-[var(--text-secondary)]">
-					<span class="sr-only">Playback speed</span>
-					<select
-						aria-label="Playback speed"
-						value={String(playerStore.playbackRate)}
-						onchange={handleRateSelect}
-						class="h-7 rounded-[6px] border border-[var(--border-subtle)] bg-[var(--surface-base)] px-2 font-mono text-[11px] text-[var(--text-primary)] focus:border-[var(--accent-primary)] focus:outline-none"
-					>
-						{#each playerStore.ratePresets as preset (preset)}
-							<option value={String(preset)}>{preset}x</option>
-						{/each}
-					</select>
-				</label>
-
-				{#if isEngineB}
-					<div class="flex items-center gap-1">
-						<button
-							type="button"
-							onclick={() => void playerStore.setLoopA(playerStore.currentTimeSec)}
-							class="inline-flex h-7 items-center gap-1 rounded-[6px] border px-2 font-mono text-[11px] transition-colors {playerStore.loopA !== null
-								? 'border-[var(--accent-primary)]/45 bg-[var(--accent-subtle)] text-[var(--accent-primary)]'
-								: 'border-[var(--border-subtle)] text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]'}"
-						>
-							<Repeat class="h-3 w-3" />
-							<span>A{playerStore.loopA !== null ? ` ${formatTime(playerStore.loopA)}` : ''}</span>
-						</button>
-
-						<button
-							type="button"
-							onclick={() => void playerStore.setLoopB(playerStore.currentTimeSec)}
-							class="inline-flex h-7 items-center gap-1 rounded-[6px] border px-2 font-mono text-[11px] transition-colors {playerStore.loopB !== null
-								? 'border-[var(--accent-primary)]/45 bg-[var(--accent-subtle)] text-[var(--accent-primary)]'
-								: 'border-[var(--border-subtle)] text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]'}"
-						>
-							<span>B{playerStore.loopB !== null ? ` ${formatTime(playerStore.loopB)}` : ''}</span>
-						</button>
-
-						{#if playerStore.loopA !== null || playerStore.loopB !== null}
-							<button
-								type="button"
-								onclick={() => void playerStore.clearLoop()}
-								aria-label="Clear A-B loop"
-								title="Clear A-B loop"
-								class="inline-flex h-7 w-7 items-center justify-center rounded-[6px] border border-[var(--border-subtle)] text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]"
-							>
-								<RotateCcw class="h-3 w-3" />
-							</button>
-						{/if}
-					</div>
-				{/if}
-			</div>
-		</div>
-	{/if}
+	<TransportBar
+		hasLecture={mounted !== null}
+		supportsLoop={isEngineB}
+		isPlaying={playerStore.isPlaying}
+		currentTimeSec={playerStore.currentTimeSec}
+		durationSec={playerStore.durationSec}
+		playbackRate={playerStore.playbackRate}
+		ratePresets={playerStore.ratePresets}
+		volume={playerStore.volume}
+		muted={playerStore.muted}
+		loopA={playerStore.loopA}
+		loopB={playerStore.loopB}
+		forceH264={playerStore.forceH264}
+		mounting={playerStore.mounting}
+		{subtitlesVisible}
+		onTogglePlay={() => void playerStore.togglePlay()}
+		onSeekTo={(sec) => void playerStore.seekTo(sec)}
+		onSeekBy={(delta) => void playerStore.seekBy(delta)}
+		onSetRate={(rate) => void playerStore.setRate(rate)}
+		onSetVolume={(volume) => void playerStore.setVolume(volume)}
+		onToggleMute={() => void playerStore.toggleMute()}
+		onSetLoopA={() => void playerStore.setLoopA(playerStore.currentTimeSec)}
+		onSetLoopB={() => void playerStore.setLoopB(playerStore.currentTimeSec)}
+		onClearLoop={() => void playerStore.clearLoop()}
+		onToggleForceH264={handleToggleForceH264}
+		onToggleSubtitles={toggleSubtitles}
+	/>
 </div>
