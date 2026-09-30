@@ -11,6 +11,7 @@ use uuid::Uuid;
 use crate::api::PendingWebviewFetches;
 use crate::auth::{CredentialStore, InMemoryCredentialStore, WindowsKeyringStore};
 use crate::db::Database;
+use crate::downloader::DownloaderRuntime;
 use crate::error::{AppError, AppResult};
 use crate::player_bridge::ActivePlayerState;
 use crate::windowing::BackdropStatus;
@@ -163,6 +164,7 @@ pub struct AppState {
     pub shortcut_lock: Arc<AtomicBool>,
     pub pairing_token: Arc<RwLock<String>>,
     pub downloader_settings: Arc<RwLock<DownloaderSettings>>,
+    pub downloader: Arc<DownloaderRuntime>,
     pub backdrop_status: Arc<RwLock<BackdropStatus>>,
     pub player: Arc<RwLock<ActivePlayerState>>,
 }
@@ -206,6 +208,7 @@ impl AppState {
             shortcut_lock: Arc::new(AtomicBool::new(false)),
             pairing_token: Arc::new(RwLock::new(generate_pairing_token())),
             downloader_settings: Arc::new(RwLock::new(downloader_settings)),
+            downloader: Arc::new(DownloaderRuntime::new()),
             backdrop_status: Arc::new(RwLock::new(BackdropStatus::fallback())),
             player: Arc::new(RwLock::new(ActivePlayerState::default())),
         }

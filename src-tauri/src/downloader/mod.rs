@@ -1,0 +1,957 @@
+pub mod range;
+pub mod worker;
+
+use std::collections::{HashMap, HashSet};
+use std::fmt;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
+
+use chrono::{DateTime, Local};
+use rusqlite::{params, OptionalExtension};
+use serde::{Deserialize, Serialize};
+use tokio::sync::{broadcast, Notify};
+use tokio_util::sync::CancellationToken;
+
+use crate::db::Database;
+use crate::error::{AppError, AppResult};
+use crate::state::{AppState, DownloaderSettings, Subsystem};
+
+const TELEMETRY_CHANNEL_CAPACITY: usize = 64;
+const DEFAULT_TARGET_RESOLUTION: u32 = 1080;
+const MIN_CONCURRENT_DOWNLOADS: usize = 1;
+const MAX_CONCURRENT_DOWNLOADS: usize = 6;
+const PRIORITY_BOOST_STEP: i64 = 10;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DownloadRequestDto {
+    pub course_id: i64,
+    pub account_id: String,
+    pub lecture_ids: Option<Vec<i64>>,
+    pub section_range: Option<String>,
+    pub target_resolution: Option<u32>,
+    pub include_subtitles: Option<bool>,
+    pub include_attachments: Option<bool>,
+    pub compress_hevc: Option<bool>,
+    pub schedule_night: Option<bool>,
+    pub priority: Option<i32>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QueueAction {
+    Pause,
+    Resume,
+    Cancel,
+    Retry,
+    Prioritize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DownloaderSettingsDto {
+    pub max_bandwidth_kbps: u64,
+    pub night_window_enabled: bool,
+    pub night_start_hour: u8,
+    pub night_end_hour: u8,
+    pub pause_on_metered: bool,
+    pub archive_dir: String,
+    pub max_concurrent: usize,
+}
+
+impl From<&DownloaderSettings> for DownloaderSettingsDto {
+    fn from(settings: &DownloaderSettings) -> Self {
+        Self {
+            max_bandwidth_kbps: settings.max_bandwidth_kbps,
+            night_window_enabled: settings.night_window_enabled,
+            night_start_hour: settings.night_start_hour,
+            night_end_hour: settings.night_end_hour,
+            pause_on_metered: settings.pause_on_metered,
+            archive_dir: settings.archive_dir.to_string_lossy().into_owned(),
+            max_concurrent: settings.max_concurrent,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueueItemTelemetryDto {
+    pub queue_id: i64,
+    pub lecture_id: i64,
+    pub course_id: i64,
+    pub lecture_title: String,
+    pub status: String,
+    pub bytes_downloaded: u64,
+    pub target_resolution: i64,
+    pub retry_count: i64,
+    pub last_error: Option<String>,
+    pub speed_kbps: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueueTelemetryDto {
+    pub items: Vec<QueueItemTelemetryDto>,
+    pub active_count: usize,
+    pub pending_count: usize,
+    pub paused_for_metered: bool,
+    pub night_window_open: bool,
+    pub total_speed_kbps: u64,
+}
+
+pub struct DownloaderRuntime {
+    telemetry_tx: broadcast::Sender<QueueTelemetryDto>,
+    notify: Arc<Notify>,
+    active_speeds_kbps: Arc<RwLock<HashMap<i64, u64>>>,
+    paused_for_metered: Arc<AtomicBool>,
+    item_tokens: Arc<Mutex<HashMap<i64, CancellationToken>>>,
+}
+
+impl fmt::Debug for DownloaderRuntime {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let active_items = self
+            .active_speeds_kbps
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len();
+        f.debug_struct("DownloaderRuntime")
+            .field("active_items", &active_items)
+            .field("paused_for_metered", &self.is_paused_for_metered())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Default for DownloaderRuntime {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DownloaderRuntime {
+    pub fn new() -> Self {
+        let (telemetry_tx, _) = broadcast::channel(TELEMETRY_CHANNEL_CAPACITY);
+        Self {
+            telemetry_tx,
+            notify: Arc::new(Notify::new()),
+            active_speeds_kbps: Arc::new(RwLock::new(HashMap::new())),
+            paused_for_metered: Arc::new(AtomicBool::new(false)),
+            item_tokens: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    pub fn notify_worker(&self) {
+        self.notify.notify_one();
+    }
+
+    pub fn notify_handle(&self) -> Arc<Notify> {
+        Arc::clone(&self.notify)
+    }
+
+    pub fn subscribe(&self) -> broadcast::Receiver<QueueTelemetryDto> {
+        self.telemetry_tx.subscribe()
+    }
+
+    pub fn is_paused_for_metered(&self) -> bool {
+        self.paused_for_metered.load(Ordering::SeqCst)
+    }
+
+    pub fn set_paused_for_metered(&self, paused: bool) {
+        self.paused_for_metered.store(paused, Ordering::SeqCst);
+        if !paused {
+            self.notify_worker();
+        }
+    }
+
+    pub fn set_active_speed(&self, lecture_id: i64, speed_kbps: u64) {
+        let mut guard = self
+            .active_speeds_kbps
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        guard.insert(lecture_id, speed_kbps);
+    }
+
+    pub fn clear_active_speed(&self, lecture_id: i64) {
+        let mut guard = self
+            .active_speeds_kbps
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        guard.remove(&lecture_id);
+    }
+
+    pub fn register_item_token(
+        &self,
+        lecture_id: i64,
+        parent: &CancellationToken,
+    ) -> CancellationToken {
+        let child = parent.child_token();
+        let mut guard = self
+            .item_tokens
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(previous) = guard.insert(lecture_id, child.clone()) {
+            previous.cancel();
+        }
+        child
+    }
+
+    pub fn cancel_item(&self, lecture_id: i64) {
+        let token = {
+            let mut guard = self
+                .item_tokens
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            guard.remove(&lecture_id)
+        };
+        if let Some(token) = token {
+            token.cancel();
+        }
+    }
+
+    pub fn clear_item_token(&self, lecture_id: i64) {
+        let mut guard = self
+            .item_tokens
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        guard.remove(&lecture_id);
+    }
+
+    pub fn snapshot(
+        &self,
+        db: &Database,
+        settings: &DownloaderSettings,
+    ) -> AppResult<QueueTelemetryDto> {
+        self.snapshot_at(db, settings, Local::now())
+    }
+
+    pub fn snapshot_at(
+        &self,
+        db: &Database,
+        settings: &DownloaderSettings,
+        now: DateTime<Local>,
+    ) -> AppResult<QueueTelemetryDto> {
+        let speeds = self
+            .active_speeds_kbps
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+
+        let items = db.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT
+                    dq.id,
+                    dq.lecture_id,
+                    l.course_id,
+                    l.title,
+                    dq.status,
+                    dq.bytes_downloaded,
+                    dq.target_resolution,
+                    dq.retry_count,
+                    dq.last_error
+                 FROM download_queue dq
+                 INNER JOIN lectures l ON l.id = dq.lecture_id
+                 ORDER BY
+                    CASE dq.status
+                        WHEN 'active' THEN 0
+                        WHEN 'pending' THEN 1
+                        WHEN 'scheduled_night' THEN 2
+                        WHEN 'paused' THEN 3
+                        WHEN 'failed' THEN 4
+                        WHEN 'completed' THEN 5
+                        ELSE 6
+                    END ASC,
+                    dq.priority DESC,
+                    dq.id ASC",
+            )?;
+
+            let rows = stmt.query_map([], |row| {
+                let lecture_id: i64 = row.get(1)?;
+                let status: String = row.get(4)?;
+                let bytes_raw: i64 = row.get(5)?;
+                let speed_kbps = if status == "active" {
+                    speeds.get(&lecture_id).copied().unwrap_or(0)
+                } else {
+                    0
+                };
+
+                Ok(QueueItemTelemetryDto {
+                    queue_id: row.get(0)?,
+                    lecture_id,
+                    course_id: row.get(2)?,
+                    lecture_title: row.get(3)?,
+                    status,
+                    bytes_downloaded: u64::try_from(bytes_raw.max(0)).unwrap_or(0),
+                    target_resolution: row.get(6)?,
+                    retry_count: row.get(7)?,
+                    last_error: row.get(8)?,
+                    speed_kbps,
+                })
+            })?;
+
+            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        })?;
+
+        let mut active_count = 0usize;
+        let mut pending_count = 0usize;
+        let mut total_speed_kbps = 0u64;
+
+        for item in &items {
+            match item.status.as_str() {
+                "active" => {
+                    active_count += 1;
+                    total_speed_kbps = total_speed_kbps.saturating_add(item.speed_kbps);
+                }
+                "pending" => pending_count += 1,
+                _ => {}
+            }
+        }
+
+        Ok(QueueTelemetryDto {
+            items,
+            active_count,
+            pending_count,
+            paused_for_metered: self.is_paused_for_metered(),
+            night_window_open: settings.is_download_window_open(now),
+            total_speed_kbps,
+        })
+    }
+
+    pub fn broadcast_telemetry(&self, db: &Database, settings: &DownloaderSettings) {
+        if self.telemetry_tx.receiver_count() == 0 {
+            return;
+        }
+        match self.snapshot(db, settings) {
+            Ok(snapshot) => {
+                let _ = self.telemetry_tx.send(snapshot);
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "failed to build download telemetry snapshot");
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct TargetLecture {
+    id: i64,
+    is_drm_protected: bool,
+    course_is_drm_flagged: bool,
+}
+
+fn read_settings(state: &AppState) -> DownloaderSettings {
+    state
+        .downloader_settings
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()
+}
+
+pub fn enqueue_download_with_clock(
+    state: &AppState,
+    request: &DownloadRequestDto,
+    now: DateTime<Local>,
+) -> AppResult<Vec<i64>> {
+    if request.course_id <= 0 {
+        return Err(AppError::InvalidInput(format!(
+            "course_id must be positive, got {}",
+            request.course_id
+        )));
+    }
+    let account_id = request.account_id.trim();
+    if account_id.is_empty() {
+        return Err(AppError::InvalidInput(
+            "account_id must not be empty".to_string(),
+        ));
+    }
+
+    let target_resolution = request
+        .target_resolution
+        .unwrap_or(DEFAULT_TARGET_RESOLUTION);
+    if target_resolution == 0 {
+        return Err(AppError::InvalidInput(
+            "target_resolution must be positive".to_string(),
+        ));
+    }
+
+    let explicit_ids = request.lecture_ids.as_deref().filter(|ids| !ids.is_empty());
+    let parsed_sections = match request.section_range.as_deref() {
+        Some(raw) => Some(range::parse_section_ranges(raw)?),
+        None => None,
+    };
+
+    if explicit_ids.is_none() && parsed_sections.is_none() {
+        return Err(AppError::InvalidInput(
+            "either lecture_ids or section_range must be provided".to_string(),
+        ));
+    }
+
+    let settings = read_settings(state);
+    let night_window_open = settings.is_download_window_open(now);
+    let should_schedule_night = request.schedule_night.unwrap_or(false)
+        || (settings.night_window_enabled && !night_window_open);
+    let initial_status = if should_schedule_night {
+        "scheduled_night"
+    } else {
+        "pending"
+    };
+
+    let include_subtitles = i64::from(request.include_subtitles.unwrap_or(true));
+    let include_attachments = i64::from(request.include_attachments.unwrap_or(true));
+    let compress_hevc = i64::from(request.compress_hevc.unwrap_or(false));
+    let priority = i64::from(request.priority.unwrap_or(0));
+
+    let enqueued_ids = state.db.with_tx(|tx| {
+        let mut seen = HashSet::new();
+        let mut targets = Vec::new();
+
+        if let Some(ids) = explicit_ids {
+            let mut stmt = tx.prepare(
+                "SELECT l.id, l.is_drm_protected, c.is_drm_flagged
+                 FROM lectures l
+                 INNER JOIN courses c
+                     ON c.id = l.course_id AND c.account_id = l.account_id
+                 WHERE l.id = ?1 AND l.course_id = ?2 AND l.account_id = ?3",
+            )?;
+
+            for &lecture_id in ids {
+                if !seen.insert(lecture_id) {
+                    continue;
+                }
+                let row = stmt
+                    .query_row(params![lecture_id, request.course_id, account_id], |r| {
+                        Ok(TargetLecture {
+                            id: r.get(0)?,
+                            is_drm_protected: r.get::<_, i64>(1)? != 0,
+                            course_is_drm_flagged: r.get::<_, i64>(2)? != 0,
+                        })
+                    })
+                    .optional()?;
+
+                let target = row.ok_or_else(|| {
+                    AppError::NotFound(format!(
+                        "lecture {lecture_id} not found in course {}",
+                        request.course_id
+                    ))
+                })?;
+                targets.push(target);
+            }
+        }
+
+        if let Some(section_indices) = &parsed_sections {
+            let wanted: HashSet<u32> = section_indices.iter().copied().collect();
+            let mut stmt = tx.prepare(
+                "SELECT l.id, s.object_index, l.is_drm_protected, c.is_drm_flagged
+                 FROM lectures l
+                 INNER JOIN sections s ON s.id = l.section_id
+                 INNER JOIN courses c
+                     ON c.id = l.course_id AND c.account_id = l.account_id
+                 WHERE s.course_id = ?1
+                   AND s.account_id = ?2
+                   AND s.is_pruned = 0
+                 ORDER BY s.object_index ASC, l.object_index ASC, l.id ASC",
+            )?;
+
+            let rows = stmt.query_map(params![request.course_id, account_id], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)? != 0,
+                    r.get::<_, i64>(3)? != 0,
+                ))
+            })?;
+
+            for entry in rows {
+                let (id, section_index, is_drm_protected, course_is_drm_flagged) = entry?;
+                let matches_range =
+                    u32::try_from(section_index).is_ok_and(|idx| wanted.contains(&idx));
+                if matches_range && seen.insert(id) {
+                    targets.push(TargetLecture {
+                        id,
+                        is_drm_protected,
+                        course_is_drm_flagged,
+                    });
+                }
+            }
+        }
+
+        if targets.is_empty() {
+            return Err(AppError::NotFound(format!(
+                "no matching lectures found for course {}",
+                request.course_id
+            )));
+        }
+
+        for target in &targets {
+            if target.is_drm_protected || target.course_is_drm_flagged {
+                return Err(AppError::DrmProtectedLiveOnly {
+                    lecture_id: target.id,
+                });
+            }
+        }
+
+        let mut enqueued = Vec::with_capacity(targets.len());
+        for target in &targets {
+            tx.execute(
+                "INSERT INTO download_queue (
+                    lecture_id,
+                    target_resolution,
+                    include_subtitles,
+                    include_attachments,
+                    compress_hevc,
+                    priority,
+                    bytes_downloaded,
+                    status,
+                    retry_count,
+                    last_error
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7, 0, NULL)
+                 ON CONFLICT(lecture_id) DO UPDATE SET
+                    target_resolution = excluded.target_resolution,
+                    include_subtitles = excluded.include_subtitles,
+                    include_attachments = excluded.include_attachments,
+                    compress_hevc = excluded.compress_hevc,
+                    priority = excluded.priority,
+                    status = CASE
+                        WHEN download_queue.status = 'active' THEN 'active'
+                        ELSE excluded.status
+                    END,
+                    last_error = NULL",
+                params![
+                    target.id,
+                    i64::from(target_resolution),
+                    include_subtitles,
+                    include_attachments,
+                    compress_hevc,
+                    priority,
+                    initial_status,
+                ],
+            )?;
+
+            tx.execute(
+                "UPDATE lectures
+                 SET offline_status = 'queued'
+                 WHERE id = ?1 AND offline_status != 'downloading'",
+                params![target.id],
+            )?;
+
+            enqueued.push(target.id);
+        }
+
+        Ok(enqueued)
+    })?;
+
+    if initial_status == "pending" {
+        state.downloader.notify_worker();
+    }
+    state.downloader.broadcast_telemetry(&state.db, &settings);
+
+    Ok(enqueued_ids)
+}
+
+pub fn control_download_item_in_state(
+    state: &AppState,
+    lecture_id: i64,
+    action: QueueAction,
+) -> AppResult<()> {
+    let settings = read_settings(state);
+
+    let should_notify = state.db.with_tx(|tx| {
+        let exists: Option<i64> = tx
+            .query_row(
+                "SELECT 1 FROM download_queue WHERE lecture_id = ?1",
+                params![lecture_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+
+        if exists.is_none() {
+            return Err(AppError::NotFound(format!(
+                "download queue item for lecture {lecture_id} not found"
+            )));
+        }
+
+        match action {
+            QueueAction::Pause => {
+                tx.execute(
+                    "UPDATE download_queue
+                     SET status = 'paused'
+                     WHERE lecture_id = ?1 AND status != 'completed'",
+                    params![lecture_id],
+                )?;
+                tx.execute(
+                    "UPDATE lectures
+                     SET offline_status = 'queued'
+                     WHERE id = ?1 AND offline_status = 'downloading'",
+                    params![lecture_id],
+                )?;
+                Ok(false)
+            }
+            QueueAction::Resume => {
+                tx.execute(
+                    "UPDATE download_queue
+                     SET status = 'pending'
+                     WHERE lecture_id = ?1 AND status IN ('paused', 'scheduled_night', 'failed')",
+                    params![lecture_id],
+                )?;
+                tx.execute(
+                    "UPDATE lectures
+                     SET offline_status = 'queued'
+                     WHERE id = ?1 AND offline_status NOT IN ('complete', 'downloading')",
+                    params![lecture_id],
+                )?;
+                Ok(true)
+            }
+            QueueAction::Retry => {
+                tx.execute(
+                    "UPDATE download_queue
+                     SET status = 'pending', last_error = NULL
+                     WHERE lecture_id = ?1",
+                    params![lecture_id],
+                )?;
+                tx.execute(
+                    "UPDATE lectures
+                     SET offline_status = 'queued'
+                     WHERE id = ?1 AND offline_status != 'downloading'",
+                    params![lecture_id],
+                )?;
+                Ok(true)
+            }
+            QueueAction::Prioritize => {
+                tx.execute(
+                    "UPDATE download_queue
+                     SET priority = priority + ?2
+                     WHERE lecture_id = ?1",
+                    params![lecture_id, PRIORITY_BOOST_STEP],
+                )?;
+                Ok(true)
+            }
+            QueueAction::Cancel => {
+                tx.execute(
+                    "DELETE FROM download_queue WHERE lecture_id = ?1",
+                    params![lecture_id],
+                )?;
+                tx.execute(
+                    "UPDATE lectures
+                     SET offline_status = 'none'
+                     WHERE id = ?1 AND offline_status != 'complete'",
+                    params![lecture_id],
+                )?;
+                Ok(false)
+            }
+        }
+    })?;
+
+    if matches!(action, QueueAction::Pause | QueueAction::Cancel) {
+        state.downloader.cancel_item(lecture_id);
+        state.downloader.clear_active_speed(lecture_id);
+    }
+    if should_notify {
+        state.downloader.notify_worker();
+    }
+    state.downloader.broadcast_telemetry(&state.db, &settings);
+
+    Ok(())
+}
+
+pub fn configure_downloader_in_state(
+    state: &AppState,
+    dto: DownloaderSettingsDto,
+) -> AppResult<DownloaderSettingsDto> {
+    if dto.night_start_hour >= 24 {
+        return Err(AppError::InvalidInput(format!(
+            "night_start_hour must be in 0..24, got {}",
+            dto.night_start_hour
+        )));
+    }
+    if dto.night_end_hour >= 24 {
+        return Err(AppError::InvalidInput(format!(
+            "night_end_hour must be in 0..24, got {}",
+            dto.night_end_hour
+        )));
+    }
+    if !(MIN_CONCURRENT_DOWNLOADS..=MAX_CONCURRENT_DOWNLOADS).contains(&dto.max_concurrent) {
+        return Err(AppError::InvalidInput(format!(
+            "max_concurrent must be between {MIN_CONCURRENT_DOWNLOADS} and {MAX_CONCURRENT_DOWNLOADS}, got {}",
+            dto.max_concurrent
+        )));
+    }
+
+    let trimmed_dir = dto.archive_dir.trim();
+    let archive_dir = if trimmed_dir.is_empty() {
+        read_settings(state).archive_dir
+    } else {
+        let path = PathBuf::from(trimmed_dir);
+        std::fs::create_dir_all(&path)?;
+        path
+    };
+
+    let updated = DownloaderSettings {
+        max_bandwidth_kbps: dto.max_bandwidth_kbps,
+        night_window_enabled: dto.night_window_enabled,
+        night_start_hour: dto.night_start_hour,
+        night_end_hour: dto.night_end_hour,
+        pause_on_metered: dto.pause_on_metered,
+        archive_dir,
+        max_concurrent: dto.max_concurrent,
+    };
+
+    {
+        let mut guard = state
+            .downloader_settings
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        *guard = updated.clone();
+    }
+
+    state.downloader.notify_worker();
+    state.downloader.broadcast_telemetry(&state.db, &updated);
+
+    Ok(DownloaderSettingsDto::from(&updated))
+}
+
+#[tauri::command]
+pub fn enqueue_download(
+    state: tauri::State<'_, AppState>,
+    request: DownloadRequestDto,
+) -> AppResult<Vec<i64>> {
+    enqueue_download_with_clock(state.inner(), &request, Local::now())
+}
+
+#[tauri::command]
+pub fn control_download_item(
+    state: tauri::State<'_, AppState>,
+    lecture_id: i64,
+    action: QueueAction,
+) -> AppResult<()> {
+    control_download_item_in_state(state.inner(), lecture_id, action)
+}
+
+#[tauri::command]
+pub fn configure_downloader(
+    state: tauri::State<'_, AppState>,
+    settings: DownloaderSettingsDto,
+) -> AppResult<DownloaderSettingsDto> {
+    configure_downloader_in_state(state.inner(), settings)
+}
+
+#[tauri::command]
+pub async fn subscribe_download_telemetry(
+    state: tauri::State<'_, AppState>,
+    on_telemetry: tauri::ipc::Channel<QueueTelemetryDto>,
+) -> AppResult<()> {
+    let settings = read_settings(state.inner());
+    let mut rx = state.downloader.subscribe();
+    let initial = state.downloader.snapshot(&state.db, &settings)?;
+    if on_telemetry.send(initial).is_err() {
+        return Ok(());
+    }
+
+    let cancel = state.tokens.subsystem_child(Subsystem::Downloads);
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = cancel.cancelled() => break,
+                recv = rx.recv() => match recv {
+                    Ok(snapshot) => {
+                        if on_telemetry.send(snapshot).is_err() {
+                            break;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        }
+    });
+
+    Ok(())
+}
+
+#[tauri::command]
+pub fn list_download_queue(state: tauri::State<'_, AppState>) -> AppResult<QueueTelemetryDto> {
+    let settings = read_settings(state.inner());
+    state.downloader.snapshot(&state.db, &settings)
+}
+
+#[tauri::command]
+pub fn get_downloader_settings(
+    state: tauri::State<'_, AppState>,
+) -> AppResult<DownloaderSettingsDto> {
+    let settings = read_settings(state.inner());
+    Ok(DownloaderSettingsDto::from(&settings))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::TimeZone;
+    use uuid::Uuid;
+
+    fn temp_dir(label: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("lectra-dl-{label}-{}", Uuid::new_v4()))
+    }
+
+    fn seed_course_with_lectures(state: &AppState, course_is_drm: bool) {
+        state
+            .db
+            .with_tx(|tx| {
+                tx.execute(
+                    "INSERT INTO accounts (id, label, account_type, portal_subdomain, keyring_service_key)
+                     VALUES ('acc-1', 'Personal', 'personal', 'www', 'key-1')",
+                    [],
+                )?;
+                tx.execute(
+                    "INSERT INTO courses (id, account_id, title, is_drm_flagged)
+                     VALUES (100, 'acc-1', 'Rust Course', ?1)",
+                    params![i64::from(course_is_drm)],
+                )?;
+                tx.execute(
+                    "INSERT INTO sections (id, course_id, account_id, object_index, title, is_pruned)
+                     VALUES (10, 100, 'acc-1', 1, 'Intro', 0),
+                            (20, 100, 'acc-1', 2, 'Pruned Section', 1),
+                            (30, 100, 'acc-1', 3, 'Core', 0)",
+                    [],
+                )?;
+                tx.execute(
+                    "INSERT INTO lectures (id, section_id, course_id, account_id, object_index, title, asset_type, is_drm_protected, stream_url_cache)
+                     VALUES (1001, 10, 100, 'acc-1', 1, 'Welcome', 'Video', 0, 'https://cdn.example.com/1001.mp4'),
+                            (1002, 20, 100, 'acc-1', 2, 'Skipped', 'Video', 0, 'https://cdn.example.com/1002.mp4'),
+                            (1003, 30, 100, 'acc-1', 3, 'Ownership', 'Video', 0, 'https://cdn.example.com/1003.mp4'),
+                            (1004, 30, 100, 'acc-1', 4, 'DRM Clip', 'Video', 1, NULL)",
+                    [],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    fn base_request() -> DownloadRequestDto {
+        DownloadRequestDto {
+            course_id: 100,
+            account_id: "acc-1".to_string(),
+            lecture_ids: None,
+            section_range: None,
+            target_resolution: Some(720),
+            include_subtitles: Some(true),
+            include_attachments: Some(true),
+            compress_hevc: Some(false),
+            schedule_night: Some(false),
+            priority: Some(5),
+        }
+    }
+
+    #[test]
+    fn enqueue_rejects_drm_lecture_and_drm_course_atomically() {
+        let state = AppState::new_in_memory(temp_dir("drm-lecture")).unwrap();
+        seed_course_with_lectures(&state, false);
+
+        let mut req = base_request();
+        req.lecture_ids = Some(vec![1001, 1004]);
+        let now = Local.with_ymd_and_hms(2026, 6, 1, 14, 0, 0).unwrap();
+
+        let err = enqueue_download_with_clock(&state, &req, now).unwrap_err();
+        assert!(matches!(
+            err,
+            AppError::DrmProtectedLiveOnly { lecture_id: 1004 }
+        ));
+
+        let snapshot = state
+            .downloader
+            .snapshot_at(&state.db, &read_settings(&state), now)
+            .unwrap();
+        assert!(snapshot.items.is_empty());
+
+        let drm_course_state = AppState::new_in_memory(temp_dir("drm-course")).unwrap();
+        seed_course_with_lectures(&drm_course_state, true);
+        let mut course_req = base_request();
+        course_req.lecture_ids = Some(vec![1001]);
+
+        let err = enqueue_download_with_clock(&drm_course_state, &course_req, now).unwrap_err();
+        assert!(matches!(
+            err,
+            AppError::DrmProtectedLiveOnly { lecture_id: 1001 }
+        ));
+    }
+
+    #[test]
+    fn enqueue_by_section_range_excludes_pruned_sections_and_respects_night_window() {
+        let state = AppState::new_in_memory(temp_dir("range")).unwrap();
+        seed_course_with_lectures(&state, false);
+        state
+            .db
+            .with_conn(|conn| {
+                conn.execute(
+                    "UPDATE lectures SET is_drm_protected = 0 WHERE id = 1004",
+                    [],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        let mut req = base_request();
+        req.section_range = Some("1-3".to_string());
+        req.schedule_night = Some(true);
+        let now = Local.with_ymd_and_hms(2026, 6, 1, 14, 0, 0).unwrap();
+
+        let ids = enqueue_download_with_clock(&state, &req, now).unwrap();
+        assert_eq!(ids, vec![1001, 1003, 1004]);
+
+        let snapshot = state
+            .downloader
+            .snapshot_at(&state.db, &read_settings(&state), now)
+            .unwrap();
+        assert_eq!(snapshot.items.len(), 3);
+        assert!(snapshot
+            .items
+            .iter()
+            .all(|item| item.status == "scheduled_night"));
+    }
+
+    #[test]
+    fn control_actions_and_settings_validation_work_as_expected() {
+        let dir = temp_dir("control");
+        let state = AppState::new_in_memory(dir.clone()).unwrap();
+        seed_course_with_lectures(&state, false);
+
+        let mut req = base_request();
+        req.lecture_ids = Some(vec![1001]);
+        let now = Local.with_ymd_and_hms(2026, 6, 1, 14, 0, 0).unwrap();
+        enqueue_download_with_clock(&state, &req, now).unwrap();
+
+        control_download_item_in_state(&state, 1001, QueueAction::Pause).unwrap();
+        control_download_item_in_state(&state, 1001, QueueAction::Prioritize).unwrap();
+        control_download_item_in_state(&state, 1001, QueueAction::Resume).unwrap();
+        control_download_item_in_state(&state, 1001, QueueAction::Cancel).unwrap();
+
+        let snapshot = state
+            .downloader
+            .snapshot_at(&state.db, &read_settings(&state), now)
+            .unwrap();
+        assert!(snapshot.items.is_empty());
+
+        let invalid = DownloaderSettingsDto {
+            max_bandwidth_kbps: 0,
+            night_window_enabled: true,
+            night_start_hour: 24,
+            night_end_hour: 6,
+            pause_on_metered: true,
+            archive_dir: String::new(),
+            max_concurrent: 2,
+        };
+        assert!(matches!(
+            configure_downloader_in_state(&state, invalid),
+            Err(AppError::InvalidInput(_))
+        ));
+
+        let custom_archive = dir.join("custom-archives");
+        let valid = DownloaderSettingsDto {
+            max_bandwidth_kbps: 5000,
+            night_window_enabled: true,
+            night_start_hour: 1,
+            night_end_hour: 6,
+            pause_on_metered: true,
+            archive_dir: custom_archive.to_string_lossy().into_owned(),
+            max_concurrent: 3,
+        };
+        let saved = configure_downloader_in_state(&state, valid).unwrap();
+        assert_eq!(saved.max_concurrent, 3);
+        assert!(custom_archive.is_dir());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

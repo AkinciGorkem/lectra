@@ -1,6 +1,7 @@
 pub mod api;
 pub mod auth;
 pub mod db;
+pub mod downloader;
 pub mod error;
 pub mod pip;
 pub mod player_bridge;
@@ -49,6 +50,7 @@ pub fn run() {
                 "Lectra application state initialized"
             );
             app.manage(state);
+            downloader::worker::spawn_download_worker(app.handle());
             smtc::init_smtc(app.handle());
             smtc::register_global_media_shortcuts(app.handle());
             windowing::init_system_tray(app.handle())?;
@@ -72,7 +74,13 @@ pub fn run() {
             player_bridge::player_control,
             player_bridge::record_playback_tick,
             smtc::set_shortcut_lock,
-            pip::toggle_pip_mode
+            pip::toggle_pip_mode,
+            downloader::enqueue_download,
+            downloader::control_download_item,
+            downloader::configure_downloader,
+            downloader::subscribe_download_telemetry,
+            downloader::list_download_queue,
+            downloader::get_downloader_settings
         ])
         .build(tauri::generate_context!())
     {
