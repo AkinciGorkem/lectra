@@ -41,6 +41,101 @@ pub struct DownloadRequestDto {
     pub priority: Option<i32>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QueueStatus {
+    Pending,
+    ScheduledNight,
+    Active,
+    Paused,
+    Completed,
+    Failed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QueueTransition {
+    SetStatus {
+        next: QueueStatus,
+        clear_error: bool,
+        notify_worker: bool,
+    },
+    BoostPriority,
+    Remove,
+    NoOp,
+}
+
+impl QueueStatus {
+    #[must_use]
+    pub const fn as_db_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::ScheduledNight => "scheduled_night",
+            Self::Active => "active",
+            Self::Paused => "paused",
+            Self::Completed => "completed",
+            Self::Failed => "failed",
+        }
+    }
+
+    #[must_use]
+    pub fn from_db_str(raw: &str) -> Option<Self> {
+        match raw {
+            "pending" => Some(Self::Pending),
+            "scheduled_night" => Some(Self::ScheduledNight),
+            "active" => Some(Self::Active),
+            "paused" => Some(Self::Paused),
+            "completed" => Some(Self::Completed),
+            "failed" => Some(Self::Failed),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn can_transition(self, target: Self) -> bool {
+        match self {
+            Self::Pending => matches!(
+                target,
+                Self::Active | Self::ScheduledNight | Self::Paused | Self::Failed
+            ),
+            Self::ScheduledNight => matches!(target, Self::Pending | Self::Paused),
+            Self::Active => matches!(
+                target,
+                Self::Pending | Self::Paused | Self::Completed | Self::Failed
+            ),
+            Self::Paused | Self::Failed | Self::Completed => matches!(target, Self::Pending),
+        }
+    }
+
+    #[must_use]
+    pub const fn apply_action(self, action: QueueAction) -> QueueTransition {
+        match action {
+            QueueAction::Pause => match self {
+                Self::Pending | Self::ScheduledNight | Self::Active => QueueTransition::SetStatus {
+                    next: Self::Paused,
+                    clear_error: false,
+                    notify_worker: false,
+                },
+                Self::Paused | Self::Completed | Self::Failed => QueueTransition::NoOp,
+            },
+            QueueAction::Resume => match self {
+                Self::Paused | Self::ScheduledNight | Self::Failed => QueueTransition::SetStatus {
+                    next: Self::Pending,
+                    clear_error: false,
+                    notify_worker: true,
+                },
+                Self::Pending | Self::Active | Self::Completed => QueueTransition::NoOp,
+            },
+            QueueAction::Retry => QueueTransition::SetStatus {
+                next: Self::Pending,
+                clear_error: true,
+                notify_worker: true,
+            },
+            QueueAction::Prioritize => QueueTransition::BoostPriority,
+            QueueAction::Cancel => QueueTransition::Remove,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum QueueAction {
@@ -82,7 +177,7 @@ pub struct QueueItemTelemetryDto {
     pub lecture_id: i64,
     pub course_id: i64,
     pub lecture_title: String,
-    pub status: String,
+    pub status: QueueStatus,
     pub bytes_downloaded: u64,
     pub target_resolution: i64,
     pub retry_count: i64,
@@ -132,6 +227,7 @@ impl Default for DownloaderRuntime {
 }
 
 impl DownloaderRuntime {
+    #[must_use]
     pub fn new() -> Self {
         let (telemetry_tx, _) = broadcast::channel(TELEMETRY_CHANNEL_CAPACITY);
         Self {
@@ -149,6 +245,7 @@ impl DownloaderRuntime {
         self.notify.notify_one();
     }
 
+    #[must_use]
     pub fn notify_handle(&self) -> Arc<Notify> {
         Arc::clone(&self.notify)
     }
@@ -157,18 +254,22 @@ impl DownloaderRuntime {
         self.scheduler_notify.notify_one();
     }
 
+    #[must_use]
     pub fn scheduler_notify_handle(&self) -> Arc<Notify> {
         Arc::clone(&self.scheduler_notify)
     }
 
+    #[must_use]
     pub fn rate_limiter(&self) -> Arc<TokenBucket> {
         Arc::clone(&self.rate_limiter)
     }
 
+    #[must_use]
     pub fn subscribe(&self) -> broadcast::Receiver<QueueTelemetryDto> {
         self.telemetry_tx.subscribe()
     }
 
+    #[must_use]
     pub fn is_paused_for_metered(&self) -> bool {
         self.paused_for_metered.load(Ordering::SeqCst)
     }
@@ -252,6 +353,11 @@ impl DownloaderRuntime {
         count
     }
 
+    /// Builds a telemetry snapshot of the download queue at the current local time.
+    ///
+    /// # Errors
+    ///
+    /// Returns `AppError::Database` if querying `download_queue` fails.
     pub fn snapshot(
         &self,
         db: &Database,
@@ -260,6 +366,11 @@ impl DownloaderRuntime {
         self.snapshot_at(db, settings, Local::now())
     }
 
+    /// Builds a telemetry snapshot of the download queue evaluated at `now`.
+    ///
+    /// # Errors
+    ///
+    /// Returns `AppError::Database` if querying `download_queue` fails or contains an unknown status.
     pub fn snapshot_at(
         &self,
         db: &Database,
@@ -302,9 +413,16 @@ impl DownloaderRuntime {
 
             let rows = stmt.query_map([], |row| {
                 let lecture_id: i64 = row.get(1)?;
-                let status: String = row.get(4)?;
+                let status_raw: String = row.get(4)?;
+                let status = QueueStatus::from_db_str(&status_raw).ok_or_else(|| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        4,
+                        rusqlite::types::Type::Text,
+                        format!("unknown download_queue status '{status_raw}'").into(),
+                    )
+                })?;
                 let bytes_raw: i64 = row.get(5)?;
-                let speed_kbps = if status == "active" {
+                let speed_kbps = if status == QueueStatus::Active {
                     speeds.get(&lecture_id).copied().unwrap_or(0)
                 } else {
                     0
@@ -332,13 +450,16 @@ impl DownloaderRuntime {
         let mut total_speed_kbps = 0u64;
 
         for item in &items {
-            match item.status.as_str() {
-                "active" => {
+            match item.status {
+                QueueStatus::Active => {
                     active_count += 1;
                     total_speed_kbps = total_speed_kbps.saturating_add(item.speed_kbps);
                 }
-                "pending" => pending_count += 1,
-                _ => {}
+                QueueStatus::Pending => pending_count += 1,
+                QueueStatus::ScheduledNight
+                | QueueStatus::Paused
+                | QueueStatus::Completed
+                | QueueStatus::Failed => {}
             }
         }
 
@@ -382,6 +503,167 @@ fn read_settings(state: &AppState) -> DownloaderSettings {
         .clone()
 }
 
+fn collect_target_lectures(
+    tx: &rusqlite::Transaction<'_>,
+    course_id: i64,
+    account_id: &str,
+    explicit_ids: Option<&[i64]>,
+    parsed_sections: Option<&[u32]>,
+) -> AppResult<Vec<TargetLecture>> {
+    let mut seen = HashSet::new();
+    let mut targets = Vec::new();
+
+    if let Some(ids) = explicit_ids {
+        let mut stmt = tx.prepare(
+            "SELECT l.id, l.is_drm_protected, c.is_drm_flagged
+             FROM lectures l
+             INNER JOIN courses c
+                 ON c.id = l.course_id AND c.account_id = l.account_id
+             WHERE l.id = ?1 AND l.course_id = ?2 AND l.account_id = ?3",
+        )?;
+
+        for &lecture_id in ids {
+            if !seen.insert(lecture_id) {
+                continue;
+            }
+            let row = stmt
+                .query_row(params![lecture_id, course_id, account_id], |r| {
+                    Ok(TargetLecture {
+                        id: r.get(0)?,
+                        is_drm_protected: r.get::<_, i64>(1)? != 0,
+                        course_is_drm_flagged: r.get::<_, i64>(2)? != 0,
+                    })
+                })
+                .optional()?;
+
+            let target = row.ok_or_else(|| {
+                AppError::NotFound(format!(
+                    "lecture {lecture_id} not found in course {course_id}"
+                ))
+            })?;
+            targets.push(target);
+        }
+    }
+
+    if let Some(section_indices) = parsed_sections {
+        let wanted: HashSet<u32> = section_indices.iter().copied().collect();
+        let mut stmt = tx.prepare(
+            "SELECT l.id, s.object_index, l.is_drm_protected, c.is_drm_flagged
+             FROM lectures l
+             INNER JOIN sections s ON s.id = l.section_id
+             INNER JOIN courses c
+                 ON c.id = l.course_id AND c.account_id = l.account_id
+             WHERE s.course_id = ?1
+               AND s.account_id = ?2
+               AND s.is_pruned = 0
+             ORDER BY s.object_index ASC, l.object_index ASC, l.id ASC",
+        )?;
+
+        let rows = stmt.query_map(params![course_id, account_id], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, i64>(2)? != 0,
+                r.get::<_, i64>(3)? != 0,
+            ))
+        })?;
+
+        for entry in rows {
+            let (id, section_index, is_drm_protected, course_is_drm_flagged) = entry?;
+            let matches_range = u32::try_from(section_index).is_ok_and(|idx| wanted.contains(&idx));
+            if matches_range && seen.insert(id) {
+                targets.push(TargetLecture {
+                    id,
+                    is_drm_protected,
+                    course_is_drm_flagged,
+                });
+            }
+        }
+    }
+
+    Ok(targets)
+}
+
+struct QueueInsertOptions {
+    target_resolution: u32,
+    include_subtitles: bool,
+    include_attachments: bool,
+    compress_hevc: bool,
+    priority: i32,
+    initial_status: QueueStatus,
+}
+
+fn upsert_queue_targets(
+    tx: &rusqlite::Transaction<'_>,
+    targets: &[TargetLecture],
+    opts: &QueueInsertOptions,
+) -> AppResult<Vec<i64>> {
+    for target in targets {
+        if target.is_drm_protected || target.course_is_drm_flagged {
+            return Err(AppError::DrmProtectedLiveOnly {
+                lecture_id: target.id,
+            });
+        }
+    }
+
+    let mut enqueued = Vec::with_capacity(targets.len());
+    for target in targets {
+        tx.execute(
+            "INSERT INTO download_queue (
+                lecture_id,
+                target_resolution,
+                include_subtitles,
+                include_attachments,
+                compress_hevc,
+                priority,
+                bytes_downloaded,
+                status,
+                retry_count,
+                last_error
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7, 0, NULL)
+             ON CONFLICT(lecture_id) DO UPDATE SET
+                target_resolution = excluded.target_resolution,
+                include_subtitles = excluded.include_subtitles,
+                include_attachments = excluded.include_attachments,
+                compress_hevc = excluded.compress_hevc,
+                priority = excluded.priority,
+                status = CASE
+                    WHEN download_queue.status = ?8 THEN ?8
+                    ELSE excluded.status
+                END,
+                last_error = NULL",
+            params![
+                target.id,
+                i64::from(opts.target_resolution),
+                i64::from(opts.include_subtitles),
+                i64::from(opts.include_attachments),
+                i64::from(opts.compress_hevc),
+                i64::from(opts.priority),
+                opts.initial_status.as_db_str(),
+                QueueStatus::Active.as_db_str(),
+            ],
+        )?;
+
+        tx.execute(
+            "UPDATE lectures
+             SET offline_status = 'queued'
+             WHERE id = ?1 AND offline_status != 'downloading'",
+            params![target.id],
+        )?;
+
+        enqueued.push(target.id);
+    }
+
+    Ok(enqueued)
+}
+
+/// Validates and atomically enqueues lectures into `download_queue` evaluated at `now`.
+///
+/// # Errors
+///
+/// Returns `AppError::InvalidInput` for invalid request fields or section ranges,
+/// `AppError::NotFound` if requested lectures do not exist, `AppError::DrmProtectedLiveOnly`
+/// if any target lecture or course is DRM-flagged, or `AppError::Database` on SQL failure.
 pub fn enqueue_download_with_clock(
     state: &AppState,
     request: &DownloadRequestDto,
@@ -422,93 +704,31 @@ pub fn enqueue_download_with_clock(
     }
 
     let settings = read_settings(state);
-    let night_window_open = settings.is_download_window_open(now);
     let should_schedule_night = request.schedule_night.unwrap_or(false)
-        || (settings.night_window_enabled && !night_window_open);
+        || (settings.night_window_enabled && !settings.is_download_window_open(now));
     let initial_status = if should_schedule_night {
-        "scheduled_night"
+        QueueStatus::ScheduledNight
     } else {
-        "pending"
+        QueueStatus::Pending
     };
 
-    let include_subtitles = i64::from(request.include_subtitles.unwrap_or(true));
-    let include_attachments = i64::from(request.include_attachments.unwrap_or(true));
-    let compress_hevc = i64::from(request.compress_hevc.unwrap_or(false));
-    let priority = i64::from(request.priority.unwrap_or(0));
+    let insert_opts = QueueInsertOptions {
+        target_resolution,
+        include_subtitles: request.include_subtitles.unwrap_or(true),
+        include_attachments: request.include_attachments.unwrap_or(true),
+        compress_hevc: request.compress_hevc.unwrap_or(false),
+        priority: request.priority.unwrap_or(0),
+        initial_status,
+    };
 
     let enqueued_ids = state.db.with_tx(|tx| {
-        let mut seen = HashSet::new();
-        let mut targets = Vec::new();
-
-        if let Some(ids) = explicit_ids {
-            let mut stmt = tx.prepare(
-                "SELECT l.id, l.is_drm_protected, c.is_drm_flagged
-                 FROM lectures l
-                 INNER JOIN courses c
-                     ON c.id = l.course_id AND c.account_id = l.account_id
-                 WHERE l.id = ?1 AND l.course_id = ?2 AND l.account_id = ?3",
-            )?;
-
-            for &lecture_id in ids {
-                if !seen.insert(lecture_id) {
-                    continue;
-                }
-                let row = stmt
-                    .query_row(params![lecture_id, request.course_id, account_id], |r| {
-                        Ok(TargetLecture {
-                            id: r.get(0)?,
-                            is_drm_protected: r.get::<_, i64>(1)? != 0,
-                            course_is_drm_flagged: r.get::<_, i64>(2)? != 0,
-                        })
-                    })
-                    .optional()?;
-
-                let target = row.ok_or_else(|| {
-                    AppError::NotFound(format!(
-                        "lecture {lecture_id} not found in course {}",
-                        request.course_id
-                    ))
-                })?;
-                targets.push(target);
-            }
-        }
-
-        if let Some(section_indices) = &parsed_sections {
-            let wanted: HashSet<u32> = section_indices.iter().copied().collect();
-            let mut stmt = tx.prepare(
-                "SELECT l.id, s.object_index, l.is_drm_protected, c.is_drm_flagged
-                 FROM lectures l
-                 INNER JOIN sections s ON s.id = l.section_id
-                 INNER JOIN courses c
-                     ON c.id = l.course_id AND c.account_id = l.account_id
-                 WHERE s.course_id = ?1
-                   AND s.account_id = ?2
-                   AND s.is_pruned = 0
-                 ORDER BY s.object_index ASC, l.object_index ASC, l.id ASC",
-            )?;
-
-            let rows = stmt.query_map(params![request.course_id, account_id], |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, i64>(1)?,
-                    r.get::<_, i64>(2)? != 0,
-                    r.get::<_, i64>(3)? != 0,
-                ))
-            })?;
-
-            for entry in rows {
-                let (id, section_index, is_drm_protected, course_is_drm_flagged) = entry?;
-                let matches_range =
-                    u32::try_from(section_index).is_ok_and(|idx| wanted.contains(&idx));
-                if matches_range && seen.insert(id) {
-                    targets.push(TargetLecture {
-                        id,
-                        is_drm_protected,
-                        course_is_drm_flagged,
-                    });
-                }
-            }
-        }
+        let targets = collect_target_lectures(
+            tx,
+            request.course_id,
+            account_id,
+            explicit_ids,
+            parsed_sections.as_deref(),
+        )?;
 
         if targets.is_empty() {
             return Err(AppError::NotFound(format!(
@@ -517,65 +737,10 @@ pub fn enqueue_download_with_clock(
             )));
         }
 
-        for target in &targets {
-            if target.is_drm_protected || target.course_is_drm_flagged {
-                return Err(AppError::DrmProtectedLiveOnly {
-                    lecture_id: target.id,
-                });
-            }
-        }
-
-        let mut enqueued = Vec::with_capacity(targets.len());
-        for target in &targets {
-            tx.execute(
-                "INSERT INTO download_queue (
-                    lecture_id,
-                    target_resolution,
-                    include_subtitles,
-                    include_attachments,
-                    compress_hevc,
-                    priority,
-                    bytes_downloaded,
-                    status,
-                    retry_count,
-                    last_error
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7, 0, NULL)
-                 ON CONFLICT(lecture_id) DO UPDATE SET
-                    target_resolution = excluded.target_resolution,
-                    include_subtitles = excluded.include_subtitles,
-                    include_attachments = excluded.include_attachments,
-                    compress_hevc = excluded.compress_hevc,
-                    priority = excluded.priority,
-                    status = CASE
-                        WHEN download_queue.status = 'active' THEN 'active'
-                        ELSE excluded.status
-                    END,
-                    last_error = NULL",
-                params![
-                    target.id,
-                    i64::from(target_resolution),
-                    include_subtitles,
-                    include_attachments,
-                    compress_hevc,
-                    priority,
-                    initial_status,
-                ],
-            )?;
-
-            tx.execute(
-                "UPDATE lectures
-                 SET offline_status = 'queued'
-                 WHERE id = ?1 AND offline_status != 'downloading'",
-                params![target.id],
-            )?;
-
-            enqueued.push(target.id);
-        }
-
-        Ok(enqueued)
+        upsert_queue_targets(tx, &targets, &insert_opts)
     })?;
 
-    if initial_status == "pending" {
+    if initial_status == QueueStatus::Pending {
         state.downloader.notify_worker();
     }
     state.downloader.broadcast_telemetry(&state.db, &settings);
@@ -583,6 +748,80 @@ pub fn enqueue_download_with_clock(
     Ok(enqueued_ids)
 }
 
+fn apply_queue_transition_tx(
+    tx: &rusqlite::Transaction<'_>,
+    lecture_id: i64,
+    current: QueueStatus,
+    transition: QueueTransition,
+) -> AppResult<(bool, bool)> {
+    match transition {
+        QueueTransition::SetStatus {
+            next,
+            clear_error,
+            notify_worker,
+        } => {
+            let sql = if clear_error {
+                "UPDATE download_queue SET status = ?1, last_error = NULL WHERE lecture_id = ?2"
+            } else {
+                "UPDATE download_queue SET status = ?1 WHERE lecture_id = ?2"
+            };
+            tx.execute(sql, params![next.as_db_str(), lecture_id])?;
+
+            let lecture_sql = match next {
+                QueueStatus::Paused => Some(
+                    "UPDATE lectures SET offline_status = 'queued' \
+                     WHERE id = ?1 AND offline_status = 'downloading'",
+                ),
+                QueueStatus::Pending if clear_error => {
+                    Some("UPDATE lectures SET offline_status = 'queued' WHERE id = ?1")
+                }
+                QueueStatus::Pending => Some(
+                    "UPDATE lectures SET offline_status = 'queued' \
+                     WHERE id = ?1 AND offline_status NOT IN ('complete', 'downloading')",
+                ),
+                QueueStatus::ScheduledNight
+                | QueueStatus::Active
+                | QueueStatus::Completed
+                | QueueStatus::Failed => None,
+            };
+            if let Some(stmt) = lecture_sql {
+                tx.execute(stmt, params![lecture_id])?;
+            }
+
+            Ok((
+                current == QueueStatus::Active && next != QueueStatus::Active,
+                notify_worker,
+            ))
+        }
+        QueueTransition::BoostPriority => {
+            tx.execute(
+                "UPDATE download_queue SET priority = priority + ?2 WHERE lecture_id = ?1",
+                params![lecture_id, PRIORITY_BOOST_STEP],
+            )?;
+            Ok((false, true))
+        }
+        QueueTransition::Remove => {
+            tx.execute(
+                "DELETE FROM download_queue WHERE lecture_id = ?1",
+                params![lecture_id],
+            )?;
+            tx.execute(
+                "UPDATE lectures SET offline_status = 'none' \
+                 WHERE id = ?1 AND offline_status != 'complete'",
+                params![lecture_id],
+            )?;
+            Ok((true, false))
+        }
+        QueueTransition::NoOp => Ok((false, false)),
+    }
+}
+
+/// Applies a typed `QueueAction` transition to an existing queue item in `state`.
+///
+/// # Errors
+///
+/// Returns `AppError::NotFound` if the lecture is not in `download_queue`, `AppError::Download`
+/// if the stored status is unrecognized, or `AppError::Database` on SQL failure.
 pub fn control_download_item_in_state(
     state: &AppState,
     lecture_id: i64,
@@ -590,93 +829,31 @@ pub fn control_download_item_in_state(
 ) -> AppResult<()> {
     let settings = read_settings(state);
 
-    let should_notify = state.db.with_tx(|tx| {
-        let exists: Option<i64> = tx
+    let (should_cancel_runtime, should_notify) = state.db.with_tx(|tx| {
+        let current_raw: Option<String> = tx
             .query_row(
-                "SELECT 1 FROM download_queue WHERE lecture_id = ?1",
+                "SELECT status FROM download_queue WHERE lecture_id = ?1",
                 params![lecture_id],
                 |row| row.get(0),
             )
             .optional()?;
 
-        if exists.is_none() {
+        let Some(raw) = current_raw else {
             return Err(AppError::NotFound(format!(
                 "download queue item for lecture {lecture_id} not found"
             )));
-        }
+        };
 
-        match action {
-            QueueAction::Pause => {
-                tx.execute(
-                    "UPDATE download_queue
-                     SET status = 'paused'
-                     WHERE lecture_id = ?1 AND status != 'completed'",
-                    params![lecture_id],
-                )?;
-                tx.execute(
-                    "UPDATE lectures
-                     SET offline_status = 'queued'
-                     WHERE id = ?1 AND offline_status = 'downloading'",
-                    params![lecture_id],
-                )?;
-                Ok(false)
-            }
-            QueueAction::Resume => {
-                tx.execute(
-                    "UPDATE download_queue
-                     SET status = 'pending'
-                     WHERE lecture_id = ?1 AND status IN ('paused', 'scheduled_night', 'failed')",
-                    params![lecture_id],
-                )?;
-                tx.execute(
-                    "UPDATE lectures
-                     SET offline_status = 'queued'
-                     WHERE id = ?1 AND offline_status NOT IN ('complete', 'downloading')",
-                    params![lecture_id],
-                )?;
-                Ok(true)
-            }
-            QueueAction::Retry => {
-                tx.execute(
-                    "UPDATE download_queue
-                     SET status = 'pending', last_error = NULL
-                     WHERE lecture_id = ?1",
-                    params![lecture_id],
-                )?;
-                tx.execute(
-                    "UPDATE lectures
-                     SET offline_status = 'queued'
-                     WHERE id = ?1 AND offline_status != 'downloading'",
-                    params![lecture_id],
-                )?;
-                Ok(true)
-            }
-            QueueAction::Prioritize => {
-                tx.execute(
-                    "UPDATE download_queue
-                     SET priority = priority + ?2
-                     WHERE lecture_id = ?1",
-                    params![lecture_id, PRIORITY_BOOST_STEP],
-                )?;
-                Ok(true)
-            }
-            QueueAction::Cancel => {
-                tx.execute(
-                    "DELETE FROM download_queue WHERE lecture_id = ?1",
-                    params![lecture_id],
-                )?;
-                tx.execute(
-                    "UPDATE lectures
-                     SET offline_status = 'none'
-                     WHERE id = ?1 AND offline_status != 'complete'",
-                    params![lecture_id],
-                )?;
-                Ok(false)
-            }
-        }
+        let current = QueueStatus::from_db_str(&raw).ok_or_else(|| {
+            AppError::Download(format!(
+                "unknown download queue status '{raw}' for lecture {lecture_id}"
+            ))
+        })?;
+
+        apply_queue_transition_tx(tx, lecture_id, current, current.apply_action(action))
     })?;
 
-    if matches!(action, QueueAction::Pause | QueueAction::Cancel) {
+    if should_cancel_runtime {
         state.downloader.cancel_item(lecture_id);
         state.downloader.clear_active_speed(lecture_id);
     }
@@ -688,9 +865,15 @@ pub fn control_download_item_in_state(
     Ok(())
 }
 
+/// Validates and updates downloader settings, rate limit, and archive directory in `state`.
+///
+/// # Errors
+///
+/// Returns `AppError::InvalidInput` for out-of-range hours or concurrency, or `AppError::Io`
+/// if creating `archive_dir` fails.
 pub fn configure_downloader_in_state(
     state: &AppState,
-    dto: DownloaderSettingsDto,
+    dto: &DownloaderSettingsDto,
 ) -> AppResult<DownloaderSettingsDto> {
     if dto.night_start_hour >= 24 {
         return Err(AppError::InvalidInput(format!(
@@ -749,6 +932,12 @@ pub fn configure_downloader_in_state(
     Ok(DownloaderSettingsDto::from(&updated))
 }
 
+/// Enqueues one or more lectures for offline download.
+///
+/// # Errors
+///
+/// Propagates validation, lookup, DRM, and database errors from `enqueue_download_with_clock`.
+#[allow(clippy::needless_pass_by_value)]
 #[tauri::command]
 pub fn enqueue_download(
     state: tauri::State<'_, AppState>,
@@ -757,6 +946,12 @@ pub fn enqueue_download(
     enqueue_download_with_clock(state.inner(), &request, Local::now())
 }
 
+/// Applies a queue control action to a lecture in the download queue.
+///
+/// # Errors
+///
+/// Propagates lookup and database errors from `control_download_item_in_state`.
+#[allow(clippy::needless_pass_by_value)]
 #[tauri::command]
 pub fn control_download_item(
     state: tauri::State<'_, AppState>,
@@ -766,14 +961,25 @@ pub fn control_download_item(
     control_download_item_in_state(state.inner(), lecture_id, action)
 }
 
+/// Persists updated downloader settings in memory and updates live limiters/schedulers.
+///
+/// # Errors
+///
+/// Propagates validation and filesystem errors from `configure_downloader_in_state`.
+#[allow(clippy::needless_pass_by_value)]
 #[tauri::command]
 pub fn configure_downloader(
     state: tauri::State<'_, AppState>,
     settings: DownloaderSettingsDto,
 ) -> AppResult<DownloaderSettingsDto> {
-    configure_downloader_in_state(state.inner(), settings)
+    configure_downloader_in_state(state.inner(), &settings)
 }
 
+/// Subscribes a frontend IPC channel to live `QueueTelemetryDto` updates.
+///
+/// # Errors
+///
+/// Returns `AppError::Database` if generating the initial queue snapshot fails.
 #[tauri::command]
 pub async fn subscribe_download_telemetry(
     state: tauri::State<'_, AppState>,
@@ -790,14 +996,14 @@ pub async fn subscribe_download_telemetry(
     tokio::spawn(async move {
         loop {
             tokio::select! {
-                _ = cancel.cancelled() => break,
+                () = cancel.cancelled() => break,
                 recv = rx.recv() => match recv {
                     Ok(snapshot) => {
                         if on_telemetry.send(snapshot).is_err() {
                             break;
                         }
                     }
-                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Lagged(_)) => {}
                     Err(broadcast::error::RecvError::Closed) => break,
                 }
             }
@@ -807,12 +1013,24 @@ pub async fn subscribe_download_telemetry(
     Ok(())
 }
 
+/// Returns the current download queue telemetry snapshot.
+///
+/// # Errors
+///
+/// Returns `AppError::Database` if querying the download queue fails.
+#[allow(clippy::needless_pass_by_value)]
 #[tauri::command]
 pub fn list_download_queue(state: tauri::State<'_, AppState>) -> AppResult<QueueTelemetryDto> {
     let settings = read_settings(state.inner());
     state.downloader.snapshot(&state.db, &settings)
 }
 
+/// Returns the active downloader configuration.
+///
+/// # Errors
+///
+/// Infallible in normal operation; returns `AppResult` for uniform Tauri command error handling.
+#[allow(clippy::needless_pass_by_value)]
 #[tauri::command]
 pub fn get_downloader_settings(
     state: tauri::State<'_, AppState>,
@@ -899,7 +1117,7 @@ mod tests {
             .downloader
             .snapshot_at(&state.db, &read_settings(&state), now)
             .unwrap();
-        assert!(snapshot.items.is_empty());
+        assert_eq!(snapshot.items.len(), 0);
 
         let drm_course_state = AppState::new_in_memory(temp_dir("drm-course")).unwrap();
         seed_course_with_lectures(&drm_course_state, true);
@@ -944,7 +1162,7 @@ mod tests {
         assert!(snapshot
             .items
             .iter()
-            .all(|item| item.status == "scheduled_night"));
+            .all(|item| item.status == QueueStatus::ScheduledNight));
     }
 
     #[test]
@@ -967,7 +1185,7 @@ mod tests {
             .downloader
             .snapshot_at(&state.db, &read_settings(&state), now)
             .unwrap();
-        assert!(snapshot.items.is_empty());
+        assert_eq!(snapshot.items.len(), 0);
 
         let invalid = DownloaderSettingsDto {
             max_bandwidth_kbps: 0,
@@ -979,7 +1197,7 @@ mod tests {
             max_concurrent: 2,
         };
         assert!(matches!(
-            configure_downloader_in_state(&state, invalid),
+            configure_downloader_in_state(&state, &invalid),
             Err(AppError::InvalidInput(_))
         ));
 
@@ -993,10 +1211,112 @@ mod tests {
             archive_dir: custom_archive.to_string_lossy().into_owned(),
             max_concurrent: 3,
         };
-        let saved = configure_downloader_in_state(&state, valid).unwrap();
+        let saved = configure_downloader_in_state(&state, &valid).unwrap();
         assert_eq!(saved.max_concurrent, 3);
         assert!(custom_archive.is_dir());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn queue_status_roundtrips_db_strings_and_enforces_state_transitions() {
+        let all_statuses = [
+            QueueStatus::Pending,
+            QueueStatus::ScheduledNight,
+            QueueStatus::Active,
+            QueueStatus::Paused,
+            QueueStatus::Completed,
+            QueueStatus::Failed,
+        ];
+        let all_actions = [
+            QueueAction::Pause,
+            QueueAction::Resume,
+            QueueAction::Cancel,
+            QueueAction::Retry,
+            QueueAction::Prioritize,
+        ];
+
+        for status in all_statuses {
+            let db_str = status.as_db_str();
+            assert_eq!(QueueStatus::from_db_str(db_str), Some(status));
+            let json = serde_json::to_string(&status).unwrap();
+            assert_eq!(json, format!("\"{db_str}\""));
+
+            for action in all_actions {
+                if let QueueTransition::SetStatus { next, .. } = status.apply_action(action) {
+                    if next != status {
+                        assert!(
+                            status.can_transition(next),
+                            "apply_action({status:?}, {action:?}) produced disallowed transition to {next:?}"
+                        );
+                    }
+                }
+            }
+        }
+
+        assert_eq!(QueueStatus::from_db_str("unknown"), None);
+        assert!(QueueStatus::Pending.can_transition(QueueStatus::Active));
+        assert!(!QueueStatus::Pending.can_transition(QueueStatus::Completed));
+        assert!(!QueueStatus::Completed.can_transition(QueueStatus::Paused));
+        assert_eq!(
+            QueueStatus::Completed.apply_action(QueueAction::Pause),
+            QueueTransition::NoOp
+        );
+        assert_eq!(
+            QueueStatus::Failed.apply_action(QueueAction::Retry),
+            QueueTransition::SetStatus {
+                next: QueueStatus::Pending,
+                clear_error: true,
+                notify_worker: true,
+            }
+        );
+    }
+
+    #[test]
+    fn control_download_item_respects_completed_pause_noop_and_failed_retry() {
+        let state = AppState::new_in_memory(temp_dir("transitions")).unwrap();
+        seed_course_with_lectures(&state, false);
+        let now = Local.with_ymd_and_hms(2026, 6, 1, 14, 0, 0).unwrap();
+
+        let mut req = base_request();
+        req.lecture_ids = Some(vec![1001, 1003]);
+        enqueue_download_with_clock(&state, &req, now).unwrap();
+
+        state
+            .db
+            .with_conn(|conn| {
+                conn.execute(
+                    "UPDATE download_queue SET status = 'completed' WHERE lecture_id = 1001",
+                    [],
+                )?;
+                conn.execute(
+                    "UPDATE download_queue SET status = 'failed', last_error = 'timeout' WHERE lecture_id = 1003",
+                    [],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        control_download_item_in_state(&state, 1001, QueueAction::Pause).unwrap();
+        control_download_item_in_state(&state, 1003, QueueAction::Retry).unwrap();
+
+        let snapshot = state
+            .downloader
+            .snapshot_at(&state.db, &read_settings(&state), now)
+            .unwrap();
+        let completed = snapshot
+            .items
+            .iter()
+            .find(|i| i.lecture_id == 1001)
+            .unwrap();
+        let retried = snapshot
+            .items
+            .iter()
+            .find(|i| i.lecture_id == 1003)
+            .unwrap();
+
+        assert_eq!(completed.status, QueueStatus::Completed);
+        assert_eq!(retried.status, QueueStatus::Pending);
+        assert_eq!(retried.last_error, None);
     }
 }

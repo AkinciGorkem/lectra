@@ -6,6 +6,11 @@ pub const MAX_SECTION_RANGE_SPAN: u32 = 10_000;
 
 /// Parses comma-separated 1-based section numbers and inclusive ranges (e.g. `"1, 3-5, 8"`)
 /// into a deduplicated, ascending list of section indices.
+///
+/// # Errors
+///
+/// Returns `AppError::InvalidInput` if the input is empty, contains non-numeric or zero indices,
+/// malformed or inverted ranges, or exceeds `MAX_SECTION_RANGE_SPAN` total sections.
 pub fn parse_section_ranges(input: &str) -> AppResult<Vec<u32>> {
     let trimmed = input.trim();
     if trimmed.is_empty() {
@@ -92,7 +97,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_mixed_singles_ranges_whitespace_and_duplicates() {
+    fn parses_single_sections_overlapping_ranges_and_unsorted_duplicates() {
+        assert_eq!(parse_section_ranges("4").unwrap(), vec![4]);
+        assert_eq!(parse_section_ranges("1, 9, 2").unwrap(), vec![1, 2, 9]);
+        assert_eq!(
+            parse_section_ranges("5-7, 1, 3-5").unwrap(),
+            vec![1, 3, 4, 5, 6, 7]
+        );
         assert_eq!(
             parse_section_ranges("1, 3-5, 8").unwrap(),
             vec![1, 3, 4, 5, 8]
@@ -100,6 +111,10 @@ mod tests {
         assert_eq!(
             parse_section_ranges(" 5, 2, 2 , 1 - 3, 3-3 ").unwrap(),
             vec![1, 2, 3, 5]
+        );
+        assert_eq!(
+            parse_section_ranges("1-10000").unwrap().len(),
+            MAX_SECTION_RANGE_SPAN as usize
         );
     }
 
@@ -120,6 +135,7 @@ mod tests {
             "5-3",
             "1-10001",
             "1-6000, 6001-10001",
+            "99999999999999",
         ] {
             let err = parse_section_ranges(invalid).unwrap_err();
             assert!(

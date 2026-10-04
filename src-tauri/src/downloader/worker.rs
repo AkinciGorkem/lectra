@@ -18,7 +18,7 @@ use tokio_util::sync::CancellationToken;
 use crate::api;
 use crate::db::Database;
 use crate::downloader::rate_limit::TokenBucket;
-use crate::downloader::{read_settings, DownloaderRuntime};
+use crate::downloader::{read_settings, DownloaderRuntime, QueueStatus};
 use crate::error::{AppError, AppResult};
 use crate::sidecars::{self, SidecarKind};
 use crate::state::{AppState, DownloaderSettings, Subsystem};
@@ -112,10 +112,10 @@ pub(crate) async fn run_worker_loop(
         }
 
         tokio::select! {
-            _ = cancel.cancelled() => break,
+            () = cancel.cancelled() => break,
             Some(_) = active_tasks.join_next(), if !active_tasks.is_empty() => {}
-            _ = notify.notified() => {}
-            _ = tokio::time::sleep(WORKER_IDLE_POLL_INTERVAL) => {}
+            () = notify.notified() => {}
+            () = tokio::time::sleep(WORKER_IDLE_POLL_INTERVAL) => {}
         }
     }
 
@@ -126,8 +126,11 @@ pub(crate) async fn run_worker_loop(
 pub(crate) fn reset_stale_active_jobs(db: &Database) -> AppResult<usize> {
     db.with_tx(|tx| {
         let count = tx.execute(
-            "UPDATE download_queue SET status = 'pending' WHERE status = 'active'",
-            [],
+            "UPDATE download_queue SET status = ?1 WHERE status = ?2",
+            params![
+                QueueStatus::Pending.as_db_str(),
+                QueueStatus::Active.as_db_str(),
+            ],
         )?;
         tx.execute(
             "UPDATE lectures SET offline_status = 'queued' WHERE offline_status = 'downloading'",
@@ -155,10 +158,10 @@ pub(crate) fn claim_next_pending_job(db: &Database) -> AppResult<Option<ClaimedD
                  INNER JOIN lectures l ON l.id = dq.lecture_id
                  INNER JOIN courses c
                      ON c.id = l.course_id AND c.account_id = l.account_id
-                 WHERE dq.status = 'pending'
+                 WHERE dq.status = ?1
                  ORDER BY dq.priority DESC, dq.id ASC
                  LIMIT 1",
-                [],
+                params![QueueStatus::Pending.as_db_str()],
                 |row| {
                     Ok((
                         ClaimedDownloadJob {
@@ -189,9 +192,9 @@ pub(crate) fn claim_next_pending_job(db: &Database) -> AppResult<Option<ClaimedD
             .to_string();
             tx.execute(
                 "UPDATE download_queue
-                 SET status = 'failed', last_error = ?1
-                 WHERE lecture_id = ?2",
-                params![err_msg, job.lecture_id],
+                 SET status = ?1, last_error = ?2
+                 WHERE lecture_id = ?3",
+                params![QueueStatus::Failed.as_db_str(), err_msg, job.lecture_id],
             )?;
             tx.execute(
                 "UPDATE lectures
@@ -203,8 +206,8 @@ pub(crate) fn claim_next_pending_job(db: &Database) -> AppResult<Option<ClaimedD
         }
 
         tx.execute(
-            "UPDATE download_queue SET status = 'active' WHERE lecture_id = ?1",
-            params![job.lecture_id],
+            "UPDATE download_queue SET status = ?1 WHERE lecture_id = ?2",
+            params![QueueStatus::Active.as_db_str(), job.lecture_id],
         )?;
         tx.execute(
             "UPDATE lectures SET offline_status = 'downloading' WHERE id = ?1",
@@ -228,12 +231,10 @@ pub(crate) fn part_path_for(output_path: &Path) -> PathBuf {
 }
 
 pub(crate) fn is_hls_stream_url(url: &str) -> bool {
-    let path = url
-        .split(['?', '#'])
-        .next()
-        .unwrap_or(url)
-        .to_ascii_lowercase();
-    path.ends_with(".m3u8") || path.ends_with(".m3u")
+    let path = url.split(['?', '#']).next().unwrap_or(url);
+    Path::new(path)
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("m3u8") || ext.eq_ignore_ascii_case("m3u"))
 }
 
 pub(crate) async fn execute_claimed_job(
@@ -265,9 +266,10 @@ pub(crate) async fn execute_claimed_job(
             if let Err(err) = state.db.with_tx(|tx| {
                 tx.execute(
                     "UPDATE download_queue
-                     SET status = 'completed', bytes_downloaded = ?1, last_error = NULL
-                     WHERE lecture_id = ?2",
+                     SET status = ?1, bytes_downloaded = ?2, last_error = NULL
+                     WHERE lecture_id = ?3",
                     params![
+                        QueueStatus::Completed.as_db_str(),
                         i64::try_from(bytes_downloaded).unwrap_or(i64::MAX),
                         job.lecture_id
                     ],
@@ -305,11 +307,16 @@ pub(crate) async fn execute_claimed_job(
             if let Err(db_err) = state.db.with_tx(|tx| {
                 tx.execute(
                     "UPDATE download_queue
-                     SET status = 'failed',
+                     SET status = ?1,
                          retry_count = retry_count + 1,
-                         last_error = ?1
-                     WHERE lecture_id = ?2 AND status = 'active'",
-                    params![err_msg, job.lecture_id],
+                         last_error = ?2
+                     WHERE lecture_id = ?3 AND status = ?4",
+                    params![
+                        QueueStatus::Failed.as_db_str(),
+                        err_msg,
+                        job.lecture_id,
+                        QueueStatus::Active.as_db_str(),
+                    ],
                 )?;
                 tx.execute(
                     "UPDATE lectures
@@ -336,7 +343,7 @@ pub(crate) async fn execute_claimed_job(
 
 fn handle_cancelled_job(db: &Database, lecture_id: i64, worker_shutting_down: bool) -> bool {
     let result = db.with_tx(|tx| {
-        let status: Option<String> = tx
+        let status_raw: Option<String> = tx
             .query_row(
                 "SELECT status FROM download_queue WHERE lecture_id = ?1",
                 params![lecture_id],
@@ -344,28 +351,29 @@ fn handle_cancelled_job(db: &Database, lecture_id: i64, worker_shutting_down: bo
             )
             .optional()?;
 
-        match status.as_deref() {
-            None => Ok(true),
-            Some("active") => {
-                let next_status = if worker_shutting_down {
-                    "pending"
-                } else {
-                    "paused"
-                };
-                tx.execute(
-                    "UPDATE download_queue SET status = ?1 WHERE lecture_id = ?2",
-                    params![next_status, lecture_id],
-                )?;
-                tx.execute(
-                    "UPDATE lectures
-                     SET offline_status = 'queued'
-                     WHERE id = ?1 AND offline_status = 'downloading'",
-                    params![lecture_id],
-                )?;
-                Ok(false)
-            }
-            Some(_) => Ok(false),
+        let Some(raw) = status_raw else {
+            return Ok(true);
+        };
+
+        if QueueStatus::from_db_str(&raw) == Some(QueueStatus::Active) {
+            let next_status = if worker_shutting_down {
+                QueueStatus::Pending
+            } else {
+                QueueStatus::Paused
+            };
+            tx.execute(
+                "UPDATE download_queue SET status = ?1 WHERE lecture_id = ?2",
+                params![next_status.as_db_str(), lecture_id],
+            )?;
+            tx.execute(
+                "UPDATE lectures
+                 SET offline_status = 'queued'
+                 WHERE id = ?1 AND offline_status = 'downloading'",
+                params![lecture_id],
+            )?;
         }
+
+        Ok(false)
     });
 
     match result {
@@ -525,7 +533,7 @@ async fn download_hls_via_yt_dlp(
     });
 
     let exit_status = tokio::select! {
-        _ = cancel.cancelled() => {
+        () = cancel.cancelled() => {
             let _ = child.kill().await;
             let _ = child.wait().await;
             return Err(AppError::Cancelled);
@@ -549,9 +557,19 @@ async fn download_hls_via_yt_dlp(
 
     let size = tokio::fs::metadata(output_path)
         .await
-        .map(|meta| meta.len())
-        .unwrap_or(0);
+        .map_or(0, |meta| meta.len());
     Ok(size)
+}
+
+async fn open_part_file(part_path: &Path, append_mode: bool) -> AppResult<tokio::fs::File> {
+    let mut opts = OpenOptions::new();
+    opts.create(true);
+    if append_mode {
+        opts.append(true);
+    } else {
+        opts.write(true).truncate(true);
+    }
+    Ok(opts.open(part_path).await?)
 }
 
 pub(crate) async fn download_direct_http_resumable(
@@ -573,25 +591,21 @@ pub(crate) async fn download_direct_http_resumable(
     };
 
     let client = api::build_direct_http_client()?;
-
     let mut response = send_range_request(&client, url, existing_bytes, cancel).await?;
 
     if response.status() == StatusCode::RANGE_NOT_SATISFIABLE && existing_bytes > 0 {
-        if let Some(total) = parse_total_from_content_range(&response) {
-            if total == existing_bytes && total > 0 {
-                finalize_part_file(&part_path, output_path).await?;
-                if let Some((lecture_id, db, _, _)) = progress {
-                    persist_bytes_downloaded(db, lecture_id, existing_bytes)?;
-                }
-                return Ok(existing_bytes);
+        if parse_total_from_content_range(&response) == Some(existing_bytes) {
+            finalize_part_file(&part_path, output_path).await?;
+            if let Some((lecture_id, db, _, _)) = progress {
+                persist_bytes_downloaded(db, lecture_id, existing_bytes)?;
             }
+            return Ok(existing_bytes);
         }
         existing_bytes = 0;
         response = send_range_request(&client, url, 0, cancel).await?;
     }
 
-    let status = response.status();
-    let append_mode = match status {
+    let append_mode = match response.status() {
         StatusCode::PARTIAL_CONTENT if existing_bytes > 0 => true,
         StatusCode::OK => {
             existing_bytes = 0;
@@ -606,21 +620,7 @@ pub(crate) async fn download_direct_http_resumable(
         }
     };
 
-    let mut file = if append_mode {
-        OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&part_path)
-            .await?
-    } else {
-        OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(&part_path)
-            .await?
-    };
-
+    let mut file = open_part_file(&part_path, append_mode).await?;
     let mut stream = response.bytes_stream();
     let mut total_bytes = existing_bytes;
     let mut since_flush_bytes: u64 = 0;
@@ -628,7 +628,7 @@ pub(crate) async fn download_direct_http_resumable(
 
     loop {
         let next = tokio::select! {
-            _ = cancel.cancelled() => {
+            () = cancel.cancelled() => {
                 file.flush().await?;
                 if let Some((lecture_id, db, _, _)) = progress {
                     let _ = persist_bytes_downloaded(db, lecture_id, total_bytes);
@@ -695,7 +695,7 @@ async fn send_range_request(
     }
 
     tokio::select! {
-        _ = cancel.cancelled() => Err(AppError::Cancelled),
+        () = cancel.cancelled() => Err(AppError::Cancelled),
         result = req.send() => result.map_err(|err| {
             AppError::Download(format!("HTTP request failed for {url}: {err}"))
         }),
@@ -728,11 +728,17 @@ fn persist_bytes_downloaded(db: &Database, lecture_id: i64, bytes: u64) -> AppRe
 }
 
 fn compute_speed_kbps(bytes: u64, elapsed: Duration) -> u64 {
-    let secs = elapsed.as_secs_f64();
-    if secs <= 0.0 {
+    let elapsed_nanos = elapsed.as_nanos();
+    if elapsed_nanos == 0 {
         return 0;
     }
-    ((bytes as f64) / 1024.0 / secs).round().max(0.0) as u64
+    let numerator = u128::from(bytes).saturating_mul(1_000_000_000);
+    let denominator = elapsed_nanos.saturating_mul(1024);
+    let rounded = numerator
+        .saturating_add(denominator / 2)
+        .checked_div(denominator)
+        .unwrap_or(0);
+    u64::try_from(rounded).unwrap_or(u64::MAX)
 }
 
 async fn download_attachments(
@@ -758,8 +764,7 @@ async fn download_attachments(
         let target = attachments_dir.join(filename);
         let already_present = tokio::fs::metadata(&target)
             .await
-            .map(|meta| meta.len() > 0)
-            .unwrap_or(false);
+            .is_ok_and(|meta| meta.len() > 0);
         if already_present {
             continue;
         }

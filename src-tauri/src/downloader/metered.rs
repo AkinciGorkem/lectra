@@ -9,11 +9,13 @@ pub enum NetworkCostKind {
 }
 
 impl NetworkCostKind {
+    #[must_use]
     pub const fn is_metered(self) -> bool {
         matches!(self, Self::Fixed | Self::Variable | Self::Roaming)
     }
 }
 
+#[must_use]
 #[cfg(target_os = "windows")]
 pub fn detect_network_cost() -> NetworkCostKind {
     use windows::Networking::Connectivity::{NetworkCostType, NetworkInformation};
@@ -41,7 +43,24 @@ pub fn detect_network_cost() -> NetworkCostKind {
     }
 }
 
+#[must_use]
 #[cfg(not(target_os = "windows"))]
 pub fn detect_network_cost() -> NetworkCostKind {
     NetworkCostKind::Unknown
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn metered_classification_matches_network_cost_variants() {
+        assert!(NetworkCostKind::Fixed.is_metered());
+        assert!(NetworkCostKind::Variable.is_metered());
+        assert!(NetworkCostKind::Roaming.is_metered());
+
+        assert!(!NetworkCostKind::Unrestricted.is_metered());
+        assert!(!NetworkCostKind::Unknown.is_metered());
+        assert!(!NetworkCostKind::Offline.is_metered());
+    }
 }
