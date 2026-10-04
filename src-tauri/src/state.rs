@@ -123,15 +123,14 @@ pub struct DownloaderSettings {
 
 impl DownloaderSettings {
     pub fn is_download_window_open(&self, now: DateTime<Local>) -> bool {
-        if !self.night_window_enabled || self.night_start_hour == self.night_end_hour {
+        if !self.night_window_enabled {
             return true;
         }
-        let hour = now.hour() as u8;
-        if self.night_start_hour < self.night_end_hour {
-            hour >= self.night_start_hour && hour < self.night_end_hour
-        } else {
-            hour >= self.night_start_hour || hour < self.night_end_hour
-        }
+        crate::downloader::scheduler::is_hour_in_window(
+            now.hour() as u8,
+            self.night_start_hour,
+            self.night_end_hour,
+        )
     }
 }
 

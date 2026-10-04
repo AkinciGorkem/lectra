@@ -17,6 +17,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::api;
 use crate::db::Database;
+use crate::downloader::rate_limit::TokenBucket;
 use crate::downloader::{read_settings, DownloaderRuntime};
 use crate::error::{AppError, AppResult};
 use crate::sidecars::{self, SidecarKind};
@@ -412,6 +413,7 @@ async fn run_job_transfer(
         )));
     }
 
+    let rate_limiter = runtime.rate_limiter();
     let bytes_downloaded = if is_hls_stream_url(stream_url) {
         let yt_dlp_path = sidecars::resolve_sidecar_path(SidecarKind::YtDlp, resource_dir)?;
         let ffmpeg_path = sidecars::resolve_sidecar_path(SidecarKind::Ffmpeg, resource_dir).ok();
@@ -421,12 +423,14 @@ async fn run_job_transfer(
             stream_url,
             output_path,
             job,
+            settings.max_bandwidth_kbps,
             cancel,
         )
         .await?
     } else {
         download_direct_http_resumable(
             Some((job.lecture_id, db, runtime, settings)),
+            Some(rate_limiter.as_ref()),
             stream_url,
             output_path,
             cancel,
@@ -435,7 +439,13 @@ async fn run_job_transfer(
     };
 
     if job.include_attachments {
-        download_attachments(&settings.archive_dir, job, cancel).await?;
+        download_attachments(
+            &settings.archive_dir,
+            job,
+            Some(rate_limiter.as_ref()),
+            cancel,
+        )
+        .await?;
     }
 
     Ok(bytes_downloaded)
@@ -447,6 +457,7 @@ async fn download_hls_via_yt_dlp(
     stream_url: &str,
     output_path: &Path,
     job: &ClaimedDownloadJob,
+    max_bandwidth_kbps: u64,
     cancel: &CancellationToken,
 ) -> AppResult<u64> {
     if let Some(parent) = output_path.parent() {
@@ -465,6 +476,11 @@ async fn download_hls_via_yt_dlp(
         .arg(format_selector)
         .arg("--merge-output-format")
         .arg("mp4");
+
+    if max_bandwidth_kbps > 0 {
+        cmd.arg("--limit-rate")
+            .arg(format!("{max_bandwidth_kbps}K"));
+    }
 
     if let Some(ffmpeg) = ffmpeg_path {
         cmd.arg("--ffmpeg-location").arg(ffmpeg);
@@ -540,6 +556,7 @@ async fn download_hls_via_yt_dlp(
 
 pub(crate) async fn download_direct_http_resumable(
     progress: Option<(i64, &Database, &DownloaderRuntime, &DownloaderSettings)>,
+    rate_limiter: Option<&TokenBucket>,
     url: &str,
     output_path: &Path,
     cancel: &CancellationToken,
@@ -627,6 +644,15 @@ pub(crate) async fn download_direct_http_resumable(
 
         let chunk =
             chunk_result.map_err(|err| AppError::Download(format!("stream read error: {err}")))?;
+        if let Some(limiter) = rate_limiter {
+            if let Err(err) = limiter.acquire(chunk.len(), cancel).await {
+                let _ = file.flush().await;
+                if let Some((lecture_id, db, _, _)) = progress {
+                    let _ = persist_bytes_downloaded(db, lecture_id, total_bytes);
+                }
+                return Err(err);
+            }
+        }
         file.write_all(&chunk).await?;
 
         let len = u64::try_from(chunk.len()).unwrap_or(0);
@@ -712,6 +738,7 @@ fn compute_speed_kbps(bytes: u64, elapsed: Duration) -> u64 {
 async fn download_attachments(
     archive_dir: &Path,
     job: &ClaimedDownloadJob,
+    rate_limiter: Option<&TokenBucket>,
     cancel: &CancellationToken,
 ) -> AppResult<()> {
     let attachments = extract_attachment_urls(&job.attachments_json);
@@ -736,7 +763,7 @@ async fn download_attachments(
         if already_present {
             continue;
         }
-        download_direct_http_resumable(None, &url, &target, cancel).await?;
+        download_direct_http_resumable(None, rate_limiter, &url, &target, cancel).await?;
     }
 
     Ok(())
@@ -966,7 +993,7 @@ mod tests {
         tokio::fs::write(&part_path, &payload[..16]).await.unwrap();
 
         let cancel = CancellationToken::new();
-        let total = download_direct_http_resumable(None, &url, &output_path, &cancel)
+        let total = download_direct_http_resumable(None, None, &url, &output_path, &cancel)
             .await
             .unwrap();
 

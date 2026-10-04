@@ -40,4 +40,4 @@ reqwest = { version = "0.12", default-features = false, features = ["cookies", "
 
 [target.'cfg(windows)'.dependencies]
 window-vibrancy = "0.8"
-windows = { version = "0.61", features = ["Foundation", "Media", "Media_Playback", "Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
+windows = { version = "0.61", features = ["Foundation", "Media", "Media_Playback", "Networking_Connectivity", "Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }

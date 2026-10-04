@@ -1,4 +1,7 @@
+pub mod metered;
 pub mod range;
+pub mod rate_limit;
+pub mod scheduler;
 pub mod worker;
 
 use std::collections::{HashMap, HashSet};
@@ -14,6 +17,7 @@ use tokio::sync::{broadcast, Notify};
 use tokio_util::sync::CancellationToken;
 
 use crate::db::Database;
+use crate::downloader::rate_limit::TokenBucket;
 use crate::error::{AppError, AppResult};
 use crate::state::{AppState, DownloaderSettings, Subsystem};
 
@@ -99,9 +103,11 @@ pub struct QueueTelemetryDto {
 pub struct DownloaderRuntime {
     telemetry_tx: broadcast::Sender<QueueTelemetryDto>,
     notify: Arc<Notify>,
+    scheduler_notify: Arc<Notify>,
     active_speeds_kbps: Arc<RwLock<HashMap<i64, u64>>>,
     paused_for_metered: Arc<AtomicBool>,
     item_tokens: Arc<Mutex<HashMap<i64, CancellationToken>>>,
+    rate_limiter: Arc<TokenBucket>,
 }
 
 impl fmt::Debug for DownloaderRuntime {
@@ -114,6 +120,7 @@ impl fmt::Debug for DownloaderRuntime {
         f.debug_struct("DownloaderRuntime")
             .field("active_items", &active_items)
             .field("paused_for_metered", &self.is_paused_for_metered())
+            .field("max_bandwidth_kbps", &self.rate_limiter.limit_kbps())
             .finish_non_exhaustive()
     }
 }
@@ -130,9 +137,11 @@ impl DownloaderRuntime {
         Self {
             telemetry_tx,
             notify: Arc::new(Notify::new()),
+            scheduler_notify: Arc::new(Notify::new()),
             active_speeds_kbps: Arc::new(RwLock::new(HashMap::new())),
             paused_for_metered: Arc::new(AtomicBool::new(false)),
             item_tokens: Arc::new(Mutex::new(HashMap::new())),
+            rate_limiter: Arc::new(TokenBucket::new(0)),
         }
     }
 
@@ -142,6 +151,18 @@ impl DownloaderRuntime {
 
     pub fn notify_handle(&self) -> Arc<Notify> {
         Arc::clone(&self.notify)
+    }
+
+    pub fn notify_scheduler(&self) {
+        self.scheduler_notify.notify_one();
+    }
+
+    pub fn scheduler_notify_handle(&self) -> Arc<Notify> {
+        Arc::clone(&self.scheduler_notify)
+    }
+
+    pub fn rate_limiter(&self) -> Arc<TokenBucket> {
+        Arc::clone(&self.rate_limiter)
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<QueueTelemetryDto> {
@@ -210,6 +231,25 @@ impl DownloaderRuntime {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         guard.remove(&lecture_id);
+    }
+
+    pub fn cancel_all_active_items(&self) -> usize {
+        let tokens: Vec<CancellationToken> = {
+            let mut guard = self
+                .item_tokens
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            guard.drain().map(|(_, token)| token).collect()
+        };
+        let count = tokens.len();
+        for token in tokens {
+            token.cancel();
+        }
+        self.active_speeds_kbps
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+        count
     }
 
     pub fn snapshot(
@@ -698,6 +738,11 @@ pub fn configure_downloader_in_state(
         *guard = updated.clone();
     }
 
+    state
+        .downloader
+        .rate_limiter()
+        .set_limit_kbps(updated.max_bandwidth_kbps);
+    state.downloader.notify_scheduler();
     state.downloader.notify_worker();
     state.downloader.broadcast_telemetry(&state.db, &updated);
 

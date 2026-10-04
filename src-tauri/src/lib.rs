@@ -51,6 +51,7 @@ pub fn run() {
             );
             app.manage(state);
             downloader::worker::spawn_download_worker(app.handle());
+            downloader::scheduler::spawn_night_and_metered_scheduler(app.handle());
             smtc::init_smtc(app.handle());
             smtc::register_global_media_shortcuts(app.handle());
             windowing::init_system_tray(app.handle())?;
