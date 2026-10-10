@@ -81,7 +81,9 @@ pub fn run() {
             downloader::configure_downloader,
             downloader::subscribe_download_telemetry,
             downloader::list_download_queue,
-            downloader::get_downloader_settings
+            downloader::get_downloader_settings,
+            downloader::storage::audit_missing_offline_files,
+            downloader::storage::relocate_archive_directory
         ])
         .build(tauri::generate_context!())
     {

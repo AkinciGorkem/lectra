@@ -2,6 +2,7 @@ pub mod metered;
 pub mod range;
 pub mod rate_limit;
 pub mod scheduler;
+pub mod storage;
 pub mod worker;
 
 use std::collections::{HashMap, HashSet};
