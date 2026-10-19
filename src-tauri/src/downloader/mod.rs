@@ -3,6 +3,7 @@ pub mod range;
 pub mod rate_limit;
 pub mod scheduler;
 pub mod storage;
+pub mod transcode;
 pub mod vault;
 pub mod worker;
 

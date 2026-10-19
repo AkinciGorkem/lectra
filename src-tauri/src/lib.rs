@@ -84,7 +84,8 @@ pub fn run() {
             downloader::get_downloader_settings,
             downloader::storage::audit_missing_offline_files,
             downloader::storage::relocate_archive_directory,
-            downloader::vault::toggle_course_vault_encryption
+            downloader::vault::toggle_course_vault_encryption,
+            downloader::transcode::transcode_lecture_hevc
         ])
         .build(tauri::generate_context!())
     {
