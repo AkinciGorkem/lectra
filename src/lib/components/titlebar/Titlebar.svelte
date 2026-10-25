@@ -4,6 +4,7 @@
 	import { getCurrentWindow } from '@tauri-apps/api/window';
 	import {
 		Copy,
+		Download,
 		Lock,
 		LockOpen,
 		Minus,
@@ -18,9 +19,12 @@
 		workspaceLabel?: string;
 		shortcutLocked?: boolean;
 		pipActive?: boolean;
+		downloadsOpen?: boolean;
+		activeDownloadsCount?: number;
 		onOpenPalette?: () => void;
 		onToggleShortcutLock?: () => void;
 		onTogglePip?: () => void;
+		onToggleDownloads?: () => void;
 		pomodoro?: Snippet;
 	}
 
@@ -28,9 +32,12 @@
 		workspaceLabel = 'Workspace',
 		shortcutLocked = false,
 		pipActive = false,
+		downloadsOpen = false,
+		activeDownloadsCount = 0,
 		onOpenPalette,
 		onToggleShortcutLock,
 		onTogglePip,
+		onToggleDownloads,
 		pomodoro
 	}: TitlebarProps = $props();
 
@@ -178,6 +185,28 @@
 					: 'text-[var(--text-secondary)] hover:bg-white/[0.08] hover:text-[var(--text-primary)]'}"
 			>
 				<PictureInPicture2 class="h-3.5 w-3.5" />
+			</button>
+
+			<button
+				type="button"
+				onclick={() => onToggleDownloads?.()}
+				aria-pressed={downloadsOpen}
+				aria-label={downloadsOpen ? 'Close Downloads drawer' : 'Open Downloads drawer'}
+				title={activeDownloadsCount > 0
+					? `Downloads (${activeDownloadsCount} active/pending)`
+					: 'Offline Downloads & Vault'}
+				class="relative flex h-6 items-center justify-center gap-1 rounded-[5px] px-1.5 transition-colors {downloadsOpen
+					? 'bg-[var(--accent-primary)]/15 text-[var(--accent-primary)] hover:bg-[var(--accent-primary)]/25'
+					: 'text-[var(--text-secondary)] hover:bg-white/[0.08] hover:text-[var(--text-primary)]'}"
+			>
+				<Download class="h-3.5 w-3.5" />
+				{#if activeDownloadsCount > 0}
+					<span
+						class="rounded-full bg-[var(--accent-primary)] px-1 text-[10px] leading-tight font-semibold tabular-nums text-[#101418]"
+					>
+						{activeDownloadsCount}
+					</span>
+				{/if}
 			</button>
 		</div>
 

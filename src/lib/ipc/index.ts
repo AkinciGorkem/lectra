@@ -3,11 +3,19 @@ import type {
 	AccountDto,
 	AccountType,
 	BackdropStatus,
+	DownloadRequestDto,
+	DownloaderSettingsDto,
 	LogicalRect,
+	MissingFilesAuditReport,
 	MountedLectureDto,
 	PlaybackTickResult,
 	PlayerAction,
-	SyncProgress
+	QueueAction,
+	QueueTelemetryDto,
+	RelocateArchiveReport,
+	SyncProgress,
+	TranscodeResultDto,
+	VaultToggleReport
 } from '../types';
 
 export const WEBVIEW_READY_EVENT = 'lectra://webview-ready';
@@ -20,6 +28,7 @@ export const PIP_STATE_EVENT = 'lectra://pip-state';
 export const PIP_SYNC_EVENT = 'lectra://pip-sync';
 export const PIP_READY_EVENT = 'lectra://pip-ready';
 export const TRAY_TOGGLE_PIP_EVENT = 'lectra://tray-toggle-pip';
+export const TRAY_TOGGLE_DOWNLOADS_EVENT = 'lectra://tray-toggle-downloads';
 
 export interface OpenLoginWebviewArgs {
 	label: string;
@@ -101,4 +110,59 @@ export function setShortcutLock(locked: boolean): Promise<boolean> {
 
 export function togglePipMode(enabled: boolean): Promise<boolean> {
 	return invoke<boolean>('toggle_pip_mode', { enabled });
+}
+
+export function enqueueDownload(request: DownloadRequestDto): Promise<number[]> {
+	return invoke<number[]>('enqueue_download', { request });
+}
+
+export function controlDownloadItem(lectureId: number, action: QueueAction): Promise<void> {
+	return invoke<void>('control_download_item', { lectureId, action });
+}
+
+export function configureDownloader(
+	settings: DownloaderSettingsDto
+): Promise<DownloaderSettingsDto> {
+	return invoke<DownloaderSettingsDto>('configure_downloader', { settings });
+}
+
+export function subscribeDownloadTelemetry(
+	onTelemetry: (telemetry: QueueTelemetryDto) => void
+): Promise<void> {
+	const channel = new Channel<QueueTelemetryDto>(onTelemetry);
+	return invoke<void>('subscribe_download_telemetry', {
+		onTelemetry: channel
+	});
+}
+
+export function listDownloadQueue(): Promise<QueueTelemetryDto> {
+	return invoke<QueueTelemetryDto>('list_download_queue');
+}
+
+export function getDownloaderSettings(): Promise<DownloaderSettingsDto> {
+	return invoke<DownloaderSettingsDto>('get_downloader_settings');
+}
+
+export function auditMissingOfflineFiles(courseId?: number): Promise<MissingFilesAuditReport> {
+	return invoke<MissingFilesAuditReport>('audit_missing_offline_files', {
+		courseId: courseId ?? null
+	});
+}
+
+export function relocateArchiveDirectory(newPath: string): Promise<RelocateArchiveReport> {
+	return invoke<RelocateArchiveReport>('relocate_archive_directory', { newPath });
+}
+
+export function toggleCourseVaultEncryption(
+	courseId: number,
+	passphrase: string
+): Promise<VaultToggleReport> {
+	return invoke<VaultToggleReport>('toggle_course_vault_encryption', {
+		courseId,
+		passphrase
+	});
+}
+
+export function transcodeLectureHevc(lectureId: number): Promise<TranscodeResultDto> {
+	return invoke<TranscodeResultDto>('transcode_lecture_hevc', { lectureId });
 }

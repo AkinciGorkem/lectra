@@ -3,6 +3,7 @@
 	import { emit, emitTo, listen, type UnlistenFn } from '@tauri-apps/api/event';
 	import { untrack } from 'svelte';
 	import { BookOpen, NotebookPen } from 'lucide-svelte';
+	import DownloadsDrawer from '../lib/components/downloads/DownloadsDrawer.svelte';
 	import AccountSwitcher from '../lib/components/library/AccountSwitcher.svelte';
 	import PlayerStage from '../lib/components/player/PlayerStage.svelte';
 	import Titlebar from '../lib/components/titlebar/Titlebar.svelte';
@@ -11,6 +12,7 @@
 		PIP_STATE_EVENT,
 		PIP_SYNC_EVENT,
 		SHORTCUT_LOCK_CHANGED_EVENT,
+		TRAY_TOGGLE_DOWNLOADS_EVENT,
 		TRAY_TOGGLE_PIP_EVENT,
 		WEBVIEW_READY_EVENT,
 		getWindowBackdropStatus,
@@ -18,6 +20,7 @@
 		togglePipMode
 	} from '../lib/ipc';
 	import { accountsStore } from '../lib/state/accounts.svelte';
+	import { downloadsStore } from '../lib/state/downloads.svelte';
 	import { overlayStore } from '../lib/state/overlay.svelte';
 	import { playerStore } from '../lib/state/player.svelte';
 	import type { BackdropStatus, PipPlaybackSnapshot } from '../lib/types';
@@ -85,7 +88,7 @@
 			}
 
 			if (active) {
-				await accountsStore.loadAccounts();
+				await Promise.all([accountsStore.loadAccounts(), downloadsStore.init()]);
 			}
 		}
 
@@ -100,6 +103,9 @@
 		});
 		registerListener<unknown>(TRAY_TOGGLE_PIP_EVENT, () => {
 			void handleTogglePip(!pipActive);
+		});
+		registerListener<unknown>(TRAY_TOGGLE_DOWNLOADS_EVENT, () => {
+			void downloadsStore.togglePauseAll();
 		});
 		registerListener<unknown>(PIP_READY_EVENT, () => {
 			pushPipSnapshot();
@@ -154,13 +160,20 @@
 		{workspaceLabel}
 		{shortcutLocked}
 		{pipActive}
+		downloadsOpen={downloadsStore.drawerOpen}
+		activeDownloadsCount={downloadsStore.activeAndPendingCount}
 		onToggleShortcutLock={() => {
 			void handleToggleShortcutLock();
 		}}
 		onTogglePip={() => {
 			void handleTogglePip();
 		}}
+		onToggleDownloads={() => {
+			downloadsStore.toggleDrawer();
+		}}
 	/>
+
+	<DownloadsDrawer />
 
 	<AccountSwitcher
 		onOverlayChange={(open) => {

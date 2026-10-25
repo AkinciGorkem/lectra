@@ -1,4 +1,5 @@
 export const SESSION_OR_CLOUDFLARE_CHALLENGE_CODE = 'SESSION_OR_CLOUDFLARE_CHALLENGE';
+export const DRM_PROTECTED_LIVE_ONLY_CODE = 'DRM_PROTECTED_LIVE_ONLY';
 
 export interface AppErrorPayload {
 	code: string;
@@ -84,6 +85,90 @@ export interface PipPlaybackSnapshot {
 	currentTimeSec: number;
 	durationSec: number;
 	playbackRate: number;
+}
+
+export type QueueStatus =
+	| 'pending'
+	| 'scheduled_night'
+	| 'active'
+	| 'paused'
+	| 'completed'
+	| 'failed';
+
+export type QueueAction = 'pause' | 'resume' | 'cancel' | 'retry' | 'prioritize';
+
+export interface DownloadRequestDto {
+	course_id: number;
+	account_id: string;
+	lecture_ids?: number[] | null;
+	section_range?: string | null;
+	target_resolution?: number | null;
+	include_subtitles?: boolean | null;
+	include_attachments?: boolean | null;
+	compress_hevc?: boolean | null;
+	schedule_night?: boolean | null;
+	priority?: number | null;
+}
+
+export interface DownloaderSettingsDto {
+	max_bandwidth_kbps: number;
+	night_window_enabled: boolean;
+	night_start_hour: number;
+	night_end_hour: number;
+	pause_on_metered: boolean;
+	archive_dir: string;
+	max_concurrent: number;
+}
+
+export interface QueueItemTelemetryDto {
+	queue_id: number;
+	lecture_id: number;
+	course_id: number;
+	lecture_title: string;
+	status: QueueStatus;
+	bytes_downloaded: number;
+	target_resolution: number;
+	retry_count: number;
+	last_error: string | null;
+	speed_kbps: number;
+}
+
+export interface QueueTelemetryDto {
+	items: QueueItemTelemetryDto[];
+	active_count: number;
+	pending_count: number;
+	paused_for_metered: boolean;
+	night_window_open: boolean;
+	total_speed_kbps: number;
+}
+
+export interface MissingFilesAuditReport {
+	checked_lectures: number;
+	missing_lecture_ids: number[];
+	recovered_lecture_ids: number[];
+}
+
+export interface RelocateArchiveReport {
+	old_dir: string;
+	new_dir: string;
+	files_moved: number;
+	lectures_updated: number;
+	courses_updated: number;
+}
+
+export interface VaultToggleReport {
+	course_id: number;
+	encrypted: boolean;
+	files_processed: number;
+}
+
+export interface TranscodeResultDto {
+	lecture_id: number;
+	encoder_used: string;
+	original_bytes: number;
+	transcoded_bytes: number;
+	saved_bytes: number;
+	output_path: string;
 }
 
 export function isAppErrorPayload(value: unknown): value is AppErrorPayload {
