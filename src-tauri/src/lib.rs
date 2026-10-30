@@ -8,6 +8,7 @@ pub mod player_bridge;
 pub mod sidecars;
 pub mod smtc;
 pub mod state;
+pub mod subtitles;
 pub mod windowing;
 
 use std::path::PathBuf;
@@ -85,7 +86,8 @@ pub fn run() {
             downloader::storage::audit_missing_offline_files,
             downloader::storage::relocate_archive_directory,
             downloader::vault::toggle_course_vault_encryption,
-            downloader::transcode::transcode_lecture_hevc
+            downloader::transcode::transcode_lecture_hevc,
+            subtitles::get_dual_subtitles
         ])
         .build(tauri::generate_context!())
     {
