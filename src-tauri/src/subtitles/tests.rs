@@ -505,4 +505,273 @@ fn subtitle_db_operations_reject_blank_languages_and_missing_lectures() {
         get_dual_subtitles_from_db(&db, 100, "  ", None),
         Err(AppError::InvalidInput(_))
     ));
+    assert!(matches!(
+        shift_subtitle_waveform_sync_in_db(
+            &db,
+            100,
+            "   ",
+            TwoPointAnchorDto {
+                first_original_ms: 1_000,
+                first_target_ms: 2_000,
+                second_original_ms: 11_000,
+                second_target_ms: 12_000,
+            },
+        ),
+        Err(AppError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        shift_subtitle_waveform_sync_in_db(
+            &db,
+            999,
+            "en",
+            TwoPointAnchorDto {
+                first_original_ms: 1_000,
+                first_target_ms: 2_000,
+                second_original_ms: 11_000,
+                second_target_ms: 12_000,
+            },
+        ),
+        Err(AppError::NotFound(_))
+    ));
+}
+
+#[test]
+fn waveform_sync_applies_constant_positive_and_negative_offsets_with_zero_clamping() {
+    let db = Database::open_in_memory().unwrap();
+    seed_lecture(&db, 10, 100);
+
+    let vtt = concat!(
+        "WEBVTT\n\n",
+        "00:00.500 --> 00:01.000\n",
+        "Early opening cue.\n\n",
+        "00:01.000 --> 00:02.500\n",
+        "Partial overlap cue.\n\n",
+        "00:05.000 --> 00:07.500\n",
+        "Main lecture body.\n",
+    );
+    assert_eq!(ingest_lecture_subtitles(&db, 100, "en", vtt).unwrap(), 3);
+
+    let shift_pos = shift_subtitle_waveform_sync_in_db(
+        &db,
+        100,
+        "en",
+        TwoPointAnchorDto {
+            first_original_ms: 1_000,
+            first_target_ms: 3_500,
+            second_original_ms: 61_000,
+            second_target_ms: 63_500,
+        },
+    )
+    .unwrap();
+    assert_eq!(shift_pos.lecture_id, 100);
+    assert_eq!(shift_pos.lang, "en");
+    assert_eq!(shift_pos.cues_updated, 3);
+    assert!((shift_pos.scale - 1.0).abs() < 1e-12);
+    assert!((shift_pos.offset_ms - 2_500.0).abs() < 1e-9);
+
+    let after_pos = get_dual_subtitles_from_db(&db, 100, "en", None).unwrap();
+    assert_eq!(
+        after_pos
+            .primary_cues
+            .iter()
+            .map(|c| (c.start_ms, c.end_ms))
+            .collect::<Vec<_>>(),
+        vec![(3_000, 3_500), (3_500, 5_000), (7_500, 10_000)]
+    );
+
+    assert_eq!(ingest_lecture_subtitles(&db, 100, "en", vtt).unwrap(), 3);
+    let shift_neg = shift_subtitle_waveform_sync_in_db(
+        &db,
+        100,
+        "en",
+        TwoPointAnchorDto {
+            first_original_ms: 2_000,
+            first_target_ms: 500,
+            second_original_ms: 62_000,
+            second_target_ms: 60_500,
+        },
+    )
+    .unwrap();
+    assert_eq!(shift_neg.cues_updated, 3);
+    assert!((shift_neg.scale - 1.0).abs() < 1e-12);
+    assert!((shift_neg.offset_ms - (-1_500.0)).abs() < 1e-9);
+
+    let after_neg = get_dual_subtitles_from_db(&db, 100, "en", None).unwrap();
+    assert_eq!(
+        after_neg
+            .primary_cues
+            .iter()
+            .map(|c| (c.start_ms, c.end_ms))
+            .collect::<Vec<_>>(),
+        vec![(0, 0), (0, 1_000), (3_500, 6_000)]
+    );
+
+    let early_hits = db.search_fts("opening", 10).unwrap();
+    assert_eq!(early_hits.len(), 1);
+    assert_eq!(early_hits[0].timestamp_ms, 0);
+
+    let body_hits = db.search_fts("body", 10).unwrap();
+    assert_eq!(body_hits.len(), 1);
+    assert_eq!(body_hits[0].timestamp_ms, 3_500);
+}
+
+#[test]
+fn waveform_sync_applies_linear_drift_scaling_updates_fts_and_preserves_sibling_language() {
+    let db = Database::open_in_memory().unwrap();
+    seed_lecture(&db, 10, 100);
+    db.index_fts_entry("note", 10, 100, 42_000, "Pinned student note")
+        .unwrap();
+
+    let en_vtt = concat!(
+        "WEBVTT\n\n",
+        "00:00:01.000 --> 00:00:03.000\n",
+        "Intro anchor for post gres.\n\n",
+        "00:01:41.000 --> 00:01:43.000\n",
+        "Second anchor with numb pie.\n\n",
+        "01:00:00.000 --> 01:00:02.500\n",
+        "One hour mark finale.\n",
+    );
+    let tr_vtt = concat!(
+        "WEBVTT\n\n",
+        "00:00:01.000 --> 00:00:03.000\n",
+        "Turkce giris altyazisi.\n\n",
+        "01:00:00.000 --> 01:00:02.500\n",
+        "Bir saatlik final.\n",
+    );
+
+    assert_eq!(ingest_lecture_subtitles(&db, 100, "en", en_vtt).unwrap(), 3);
+    assert_eq!(ingest_lecture_subtitles(&db, 100, "tr", tr_vtt).unwrap(), 2);
+
+    let result = shift_subtitle_waveform_sync_in_db(
+        &db,
+        100,
+        "en",
+        TwoPointAnchorDto {
+            first_original_ms: 1_000,
+            first_target_ms: 1_500,
+            second_original_ms: 101_000,
+            second_target_ms: 105_500,
+        },
+    )
+    .unwrap();
+
+    assert_eq!(result.lecture_id, 100);
+    assert_eq!(result.lang, "en");
+    assert_eq!(result.cues_updated, 3);
+    assert!((result.scale - 1.04).abs() < 1e-12);
+    assert!((result.offset_ms - 460.0).abs() < 1e-9);
+
+    let dual = get_dual_subtitles_from_db(&db, 100, "en", Some("tr")).unwrap();
+    assert_eq!(
+        dual.primary_cues
+            .iter()
+            .map(|c| (c.start_ms, c.end_ms))
+            .collect::<Vec<_>>(),
+        vec![(1_500, 3_580), (105_500, 107_580), (3_744_460, 3_747_060)]
+    );
+    assert_eq!(
+        dual.secondary_cues
+            .iter()
+            .map(|c| (c.start_ms, c.end_ms))
+            .collect::<Vec<_>>(),
+        vec![(1_000, 3_000), (3_600_000, 3_602_500)]
+    );
+
+    let finale_hits = db.search_fts("finale", 10).unwrap();
+    assert_eq!(finale_hits.len(), 1);
+    assert_eq!(finale_hits[0].source_type, "subtitle");
+    assert_eq!(finale_hits[0].timestamp_ms, 3_744_460);
+
+    let numpy_hits = db.search_fts("NumPy", 10).unwrap();
+    assert_eq!(numpy_hits.len(), 1);
+    assert_eq!(numpy_hits[0].timestamp_ms, 105_500);
+
+    let tr_hits = db.search_fts("saatlik", 10).unwrap();
+    assert_eq!(tr_hits.len(), 1);
+    assert_eq!(tr_hits[0].source_type, "subtitle");
+    assert_eq!(tr_hits[0].timestamp_ms, 3_600_000);
+
+    let note_hits = db.search_fts("Pinned", 10).unwrap();
+    assert_eq!(note_hits.len(), 1);
+    assert_eq!(note_hits[0].source_type, "note");
+    assert_eq!(note_hits[0].timestamp_ms, 42_000);
+}
+
+#[test]
+fn linear_time_transform_rejects_degenerate_negative_reversed_and_out_of_range_anchors() {
+    let invalid_anchors = [
+        (
+            "degenerate original timestamps",
+            TwoPointAnchorDto {
+                first_original_ms: 1_000,
+                first_target_ms: 1_500,
+                second_original_ms: 1_000,
+                second_target_ms: 2_500,
+            },
+        ),
+        (
+            "degenerate target timestamps",
+            TwoPointAnchorDto {
+                first_original_ms: 1_000,
+                first_target_ms: 1_500,
+                second_original_ms: 5_000,
+                second_target_ms: 1_500,
+            },
+        ),
+        (
+            "reversed timeline",
+            TwoPointAnchorDto {
+                first_original_ms: 1_000,
+                first_target_ms: 5_000,
+                second_original_ms: 5_000,
+                second_target_ms: 1_000,
+            },
+        ),
+        (
+            "scale below lower bound",
+            TwoPointAnchorDto {
+                first_original_ms: 0,
+                first_target_ms: 0,
+                second_original_ms: 40_000,
+                second_target_ms: 10_000,
+            },
+        ),
+        (
+            "scale above upper bound",
+            TwoPointAnchorDto {
+                first_original_ms: 0,
+                first_target_ms: 0,
+                second_original_ms: 10_000,
+                second_target_ms: 25_000,
+            },
+        ),
+        (
+            "negative original timestamp",
+            TwoPointAnchorDto {
+                first_original_ms: -1,
+                first_target_ms: 1_000,
+                second_original_ms: 10_000,
+                second_target_ms: 11_000,
+            },
+        ),
+        (
+            "negative target timestamp",
+            TwoPointAnchorDto {
+                first_original_ms: 1_000,
+                first_target_ms: -10,
+                second_original_ms: 10_000,
+                second_target_ms: 11_000,
+            },
+        ),
+    ];
+
+    for (label, anchor) in invalid_anchors {
+        assert!(
+            matches!(
+                LinearTimeTransform::from_two_point_anchor(anchor),
+                Err(AppError::InvalidInput(_))
+            ),
+            "expected InvalidInput for {label}: {anchor:?}"
+        );
+    }
 }

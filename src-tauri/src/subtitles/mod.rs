@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 use std::fmt::Write as _;
 
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use serde::{Deserialize, Serialize};
 
 use crate::db::Database;
@@ -9,6 +9,8 @@ use crate::error::{AppError, AppResult};
 use crate::state::AppState;
 
 const SUBTITLE_FTS_SOURCE: &str = "subtitle";
+const MIN_SYNC_SCALE: f64 = 0.5;
+const MAX_SYNC_SCALE: f64 = 2.0;
 
 const TECHNICAL_GLOSSARY: &[(&[&str], &str)] = &[
     (&["cargo", "clip", "py"], "cargo clippy"),
@@ -50,6 +52,77 @@ pub struct DualSubtitlesDto {
     pub primary_cues: Vec<SubtitleCueDto>,
     pub secondary_cues: Vec<SubtitleCueDto>,
     pub available_langs: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TwoPointAnchorDto {
+    pub first_original_ms: i64,
+    pub first_target_ms: i64,
+    pub second_original_ms: i64,
+    pub second_target_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SubtitleSyncResultDto {
+    pub lecture_id: i64,
+    pub lang: String,
+    pub cues_updated: usize,
+    pub scale: f64,
+    pub offset_ms: f64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LinearTimeTransform {
+    pub scale: f64,
+    pub offset_ms: f64,
+}
+
+impl LinearTimeTransform {
+    pub fn from_two_point_anchor(anchor: TwoPointAnchorDto) -> AppResult<Self> {
+        if anchor.first_original_ms < 0
+            || anchor.first_target_ms < 0
+            || anchor.second_original_ms < 0
+            || anchor.second_target_ms < 0
+        {
+            return Err(AppError::InvalidInput(
+                "subtitle sync anchor timestamps must be non-negative".to_string(),
+            ));
+        }
+
+        let original_delta = anchor.second_original_ms - anchor.first_original_ms;
+        if original_delta == 0 {
+            return Err(AppError::InvalidInput(
+                "subtitle sync original anchor timestamps must be distinct".to_string(),
+            ));
+        }
+
+        let target_delta = anchor.second_target_ms - anchor.first_target_ms;
+        if target_delta == 0 {
+            return Err(AppError::InvalidInput(
+                "subtitle sync target anchor timestamps must be distinct".to_string(),
+            ));
+        }
+
+        let scale = target_delta as f64 / original_delta as f64;
+        if !(MIN_SYNC_SCALE..=MAX_SYNC_SCALE).contains(&scale) {
+            return Err(AppError::InvalidInput(format!(
+                "subtitle sync scale {scale} is outside valid bounds ({MIN_SYNC_SCALE}..={MAX_SYNC_SCALE})"
+            )));
+        }
+
+        let raw_offset = anchor.first_target_ms as f64 - scale * (anchor.first_original_ms as f64);
+        let offset_ms = if raw_offset == 0.0 { 0.0 } else { raw_offset };
+
+        Ok(Self { scale, offset_ms })
+    }
+
+    #[must_use]
+    pub fn apply(&self, start_ms: i64, end_ms: i64) -> (i64, i64) {
+        let map_time = |t: i64| (self.scale * (t as f64) + self.offset_ms).round() as i64;
+        let new_start = map_time(start_ms).max(0);
+        let new_end = map_time(end_ms).max(new_start);
+        (new_start, new_end)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -479,6 +552,36 @@ pub fn format_as_srt(cues: &[ParsedSubtitleCue]) -> String {
     out
 }
 
+fn require_lecture_course_id(tx: &Transaction<'_>, lecture_id: i64) -> AppResult<i64> {
+    tx.query_row(
+        "SELECT course_id FROM lectures WHERE id = ?1",
+        params![lecture_id],
+        |row| row.get(0),
+    )
+    .optional()?
+    .ok_or_else(|| AppError::NotFound(format!("lecture {lecture_id} not found")))
+}
+
+fn rebuild_lecture_subtitle_fts(
+    tx: &Transaction<'_>,
+    course_id: i64,
+    lecture_id: i64,
+) -> AppResult<()> {
+    tx.execute(
+        "DELETE FROM library_search_fts WHERE source_type = ?1 AND lecture_id = ?2",
+        params![SUBTITLE_FTS_SOURCE, lecture_id],
+    )?;
+    tx.execute(
+        "INSERT INTO library_search_fts (source_type, course_id, lecture_id, timestamp_ms, content)
+         SELECT ?1, ?2, lecture_id, start_ms, repaired_text
+         FROM subtitle_cues
+         WHERE lecture_id = ?3
+         ORDER BY start_ms ASC, id ASC",
+        params![SUBTITLE_FTS_SOURCE, course_id, lecture_id],
+    )?;
+    Ok(())
+}
+
 pub fn ingest_lecture_subtitles(
     db: &Database,
     lecture_id: i64,
@@ -495,19 +598,7 @@ pub fn ingest_lecture_subtitles(
     let parsed = parse_subtitles(raw_content);
 
     db.with_tx(|tx| {
-        let course_id: Option<i64> = tx
-            .query_row(
-                "SELECT course_id FROM lectures WHERE id = ?1",
-                params![lecture_id],
-                |row| row.get(0),
-            )
-            .optional()?;
-
-        let Some(course_id) = course_id else {
-            return Err(AppError::NotFound(format!(
-                "lecture {lecture_id} not found"
-            )));
-        };
+        let course_id = require_lecture_course_id(tx, lecture_id)?;
 
         tx.execute(
             "DELETE FROM subtitle_cues WHERE lecture_id = ?1 AND lang = ?2",
@@ -534,20 +625,64 @@ pub fn ingest_lecture_subtitles(
 
         // Rebuild subtitle FTS rows for this lecture across all stored languages so
         // re-ingestion stays idempotent without wiping sibling language tracks.
-        tx.execute(
-            "DELETE FROM library_search_fts WHERE source_type = ?1 AND lecture_id = ?2",
-            params![SUBTITLE_FTS_SOURCE, lecture_id],
-        )?;
-        tx.execute(
-            "INSERT INTO library_search_fts (source_type, course_id, lecture_id, timestamp_ms, content)
-             SELECT ?1, ?2, lecture_id, start_ms, repaired_text
-             FROM subtitle_cues
-             WHERE lecture_id = ?3
-             ORDER BY start_ms ASC, id ASC",
-            params![SUBTITLE_FTS_SOURCE, course_id, lecture_id],
-        )?;
+        rebuild_lecture_subtitle_fts(tx, course_id, lecture_id)?;
 
         Ok(parsed.len())
+    })
+}
+
+pub fn shift_subtitle_waveform_sync_in_db(
+    db: &Database,
+    lecture_id: i64,
+    lang: &str,
+    two_point_anchor: TwoPointAnchorDto,
+) -> AppResult<SubtitleSyncResultDto> {
+    let normalized_lang = lang.trim();
+    if normalized_lang.is_empty() {
+        return Err(AppError::InvalidInput(
+            "subtitle language must not be empty".to_string(),
+        ));
+    }
+
+    let transform = LinearTimeTransform::from_two_point_anchor(two_point_anchor)?;
+
+    db.with_tx(|tx| {
+        let course_id = require_lecture_course_id(tx, lecture_id)?;
+
+        let cues: Vec<(i64, i64, i64)> = {
+            let mut select_stmt = tx.prepare(
+                "SELECT id, start_ms, end_ms
+                 FROM subtitle_cues
+                 WHERE lecture_id = ?1 AND lang = ?2
+                 ORDER BY start_ms ASC, id ASC",
+            )?;
+            let rows = select_stmt.query_map(params![lecture_id, normalized_lang], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+
+        {
+            let mut update_stmt = tx.prepare(
+                "UPDATE subtitle_cues
+                 SET start_ms = ?1, end_ms = ?2
+                 WHERE id = ?3",
+            )?;
+            for &(cue_id, start_ms, end_ms) in &cues {
+                let (new_start, new_end) = transform.apply(start_ms, end_ms);
+                update_stmt.execute(params![new_start, new_end, cue_id])?;
+            }
+        }
+
+        rebuild_lecture_subtitle_fts(tx, course_id, lecture_id)?;
+
+        Ok(SubtitleSyncResultDto {
+            lecture_id,
+            lang: normalized_lang.to_string(),
+            cues_updated: cues.len(),
+            scale: transform.scale,
+            offset_ms: transform.offset_ms,
+        })
     })
 }
 
@@ -636,6 +771,16 @@ pub async fn get_dual_subtitles(
         &primary_lang,
         secondary_lang.as_deref(),
     )
+}
+
+#[tauri::command]
+pub async fn shift_subtitle_waveform_sync(
+    state: tauri::State<'_, AppState>,
+    lecture_id: i64,
+    lang: String,
+    two_point_anchor: TwoPointAnchorDto,
+) -> AppResult<SubtitleSyncResultDto> {
+    shift_subtitle_waveform_sync_in_db(&state.db, lecture_id, &lang, two_point_anchor)
 }
 
 #[cfg(test)]

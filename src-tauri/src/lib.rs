@@ -87,7 +87,8 @@ pub fn run() {
             downloader::storage::relocate_archive_directory,
             downloader::vault::toggle_course_vault_encryption,
             downloader::transcode::transcode_lecture_hevc,
-            subtitles::get_dual_subtitles
+            subtitles::get_dual_subtitles,
+            subtitles::shift_subtitle_waveform_sync
         ])
         .build(tauri::generate_context!())
     {
