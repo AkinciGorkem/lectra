@@ -3,6 +3,7 @@ pub mod auth;
 pub mod db;
 pub mod downloader;
 pub mod error;
+pub mod notes_obsidian;
 pub mod pip;
 pub mod player_bridge;
 pub mod sidecars;
@@ -88,7 +89,10 @@ pub fn run() {
             downloader::vault::toggle_course_vault_encryption,
             downloader::transcode::transcode_lecture_hevc,
             subtitles::get_dual_subtitles,
-            subtitles::shift_subtitle_waveform_sync
+            subtitles::shift_subtitle_waveform_sync,
+            notes_obsidian::save_anchored_note,
+            notes_obsidian::realign_lecture_notes,
+            notes_obsidian::list_lecture_notes
         ])
         .build(tauri::generate_context!())
     {
