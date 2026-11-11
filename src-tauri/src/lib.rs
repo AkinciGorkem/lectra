@@ -92,7 +92,9 @@ pub fn run() {
             subtitles::shift_subtitle_waveform_sync,
             notes_obsidian::save_anchored_note,
             notes_obsidian::realign_lecture_notes,
-            notes_obsidian::list_lecture_notes
+            notes_obsidian::list_lecture_notes,
+            notes_obsidian::obsidian::configure_obsidian_vault,
+            notes_obsidian::obsidian::get_obsidian_status
         ])
         .build(tauri::generate_context!())
     {

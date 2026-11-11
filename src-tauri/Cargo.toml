@@ -40,6 +40,7 @@ rand = "0.8"
 keyring = { version = "3.6", features = ["windows-native"] }
 url = "2"
 reqwest = { version = "0.12", default-features = false, features = ["cookies", "json", "stream", "rustls-tls"] }
+notify-debouncer-full = "0.8"
 
 [target.'cfg(windows)'.dependencies]
 window-vibrancy = "0.8"

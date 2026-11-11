@@ -1,3 +1,5 @@
+pub mod obsidian;
+
 use std::collections::HashSet;
 
 use chrono::Utc;
@@ -339,7 +341,7 @@ fn format_note_fts_content(markdown_body: &str, transcript_anchor_text: Option<&
     }
 }
 
-fn rebuild_lecture_notes_fts(tx: &Transaction<'_>, lecture_id: i64) -> AppResult<()> {
+pub(crate) fn rebuild_lecture_notes_fts(tx: &Transaction<'_>, lecture_id: i64) -> AppResult<()> {
     tx.execute(
         "DELETE FROM library_search_fts
          WHERE lecture_id = ?1
@@ -611,12 +613,20 @@ pub fn list_lecture_notes_from_db(db: &Database, lecture_id: i64) -> AppResult<V
     })
 }
 
+pub fn save_anchored_note_with_sync(state: &AppState, input: &NoteInputDto) -> AppResult<NoteDto> {
+    let mut note = save_anchored_note_in_db(&state.db, input)?;
+    if let Some(rel_path) = obsidian::write_note_to_obsidian(state, &note)? {
+        note.obsidian_rel_path = Some(rel_path);
+    }
+    Ok(note)
+}
+
 #[tauri::command]
 pub async fn save_anchored_note(
     state: tauri::State<'_, AppState>,
     input: NoteInputDto,
 ) -> AppResult<NoteDto> {
-    save_anchored_note_in_db(&state.db, &input)
+    save_anchored_note_with_sync(&state, &input)
 }
 
 #[tauri::command]

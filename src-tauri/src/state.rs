@@ -13,6 +13,7 @@ use crate::auth::{CredentialStore, InMemoryCredentialStore, WindowsKeyringStore}
 use crate::db::Database;
 use crate::downloader::DownloaderRuntime;
 use crate::error::{AppError, AppResult};
+use crate::notes_obsidian::obsidian::ObsidianSyncState;
 use crate::player_bridge::ActivePlayerState;
 use crate::windowing::BackdropStatus;
 
@@ -164,6 +165,7 @@ pub struct AppState {
     pub pairing_token: Arc<RwLock<String>>,
     pub downloader_settings: Arc<RwLock<DownloaderSettings>>,
     pub downloader: Arc<DownloaderRuntime>,
+    pub obsidian: Arc<ObsidianSyncState>,
     pub backdrop_status: Arc<RwLock<BackdropStatus>>,
     pub player: Arc<RwLock<ActivePlayerState>>,
 }
@@ -208,6 +210,7 @@ impl AppState {
             pairing_token: Arc::new(RwLock::new(generate_pairing_token())),
             downloader_settings: Arc::new(RwLock::new(downloader_settings)),
             downloader: Arc::new(DownloaderRuntime::new()),
+            obsidian: Arc::new(ObsidianSyncState::new()),
             backdrop_status: Arc::new(RwLock::new(BackdropStatus::fallback())),
             player: Arc::new(RwLock::new(ActivePlayerState::default())),
         }
