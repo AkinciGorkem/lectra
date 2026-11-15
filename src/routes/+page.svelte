@@ -2,11 +2,12 @@
 	import { isTauri } from '@tauri-apps/api/core';
 	import { emit, emitTo, listen, type UnlistenFn } from '@tauri-apps/api/event';
 	import { untrack } from 'svelte';
-	import { BookOpen, NotebookPen } from 'lucide-svelte';
+	import { BookOpen } from 'lucide-svelte';
 	import DownloadsDrawer from '../lib/components/downloads/DownloadsDrawer.svelte';
 	import AccountSwitcher from '../lib/components/library/AccountSwitcher.svelte';
 	import PlayerStage from '../lib/components/player/PlayerStage.svelte';
 	import Titlebar from '../lib/components/titlebar/Titlebar.svelte';
+	import WorkspacePane from '../lib/components/workspace/WorkspacePane.svelte';
 	import {
 		PIP_READY_EVENT,
 		PIP_STATE_EVENT,
@@ -23,7 +24,11 @@
 	import { downloadsStore } from '../lib/state/downloads.svelte';
 	import { overlayStore } from '../lib/state/overlay.svelte';
 	import { playerStore } from '../lib/state/player.svelte';
-	import type { BackdropStatus, PipPlaybackSnapshot } from '../lib/types';
+	import type {
+		ActiveSubtitlesSnapshot,
+		BackdropStatus,
+		PipPlaybackSnapshot
+	} from '../lib/types';
 
 	const FALLBACK_BACKDROP: BackdropStatus = {
 		mica_applied: false,
@@ -33,6 +38,12 @@
 	let backdrop = $state<BackdropStatus>(FALLBACK_BACKDROP);
 	let shortcutLocked = $state(false);
 	let pipActive = $state(false);
+	let activeSubtitles = $state<ActiveSubtitlesSnapshot>({
+		primaryText: null,
+		secondaryText: null,
+		primaryLang: 'EN',
+		secondaryLang: undefined
+	});
 
 	const backdropClass = $derived(backdrop.mica_applied ? 'mica-active' : 'mica-fallback');
 	const workspaceLabel = $derived(accountsStore.activeAccount?.label ?? 'Workspace');
@@ -205,20 +216,18 @@
 		</aside>
 
 		<section class="fluent-surface-base flex min-h-0 flex-col">
-			<PlayerStage />
+			<PlayerStage
+				primarySubtitle={activeSubtitles.primaryText}
+				secondarySubtitle={activeSubtitles.secondaryText}
+				primaryLang={activeSubtitles.primaryLang}
+				secondaryLang={activeSubtitles.secondaryLang}
+			/>
 		</section>
 
-		<aside class="flex min-h-0 flex-col bg-transparent">
-			<div class="flex items-center gap-2 border-b border-[var(--border-subtle)] px-4 py-3 text-xs font-medium tracking-wide text-[var(--text-secondary)] uppercase">
-				<NotebookPen class="h-3.5 w-3.5 text-[var(--accent-primary)]" />
-				<span>Notes</span>
-			</div>
-			<div class="flex flex-1 flex-col items-center justify-center gap-2 px-5 text-center">
-				<p class="text-sm font-medium text-[var(--text-primary)]">No active notes</p>
-				<p class="text-xs leading-relaxed text-[var(--text-secondary)]">
-					Timestamped notes and code snippets for the current lesson will appear here.
-				</p>
-			</div>
-		</aside>
+		<WorkspacePane
+			onActiveSubtitlesChange={(snapshot) => {
+				activeSubtitles = snapshot;
+			}}
+		/>
 	</main>
 </div>

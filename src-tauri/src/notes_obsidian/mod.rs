@@ -1,3 +1,4 @@
+pub mod anki;
 pub mod obsidian;
 
 use std::collections::HashSet;

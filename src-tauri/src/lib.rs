@@ -4,6 +4,7 @@ pub mod db;
 pub mod downloader;
 pub mod error;
 pub mod notes_obsidian;
+pub mod ocr;
 pub mod pip;
 pub mod player_bridge;
 pub mod sidecars;
@@ -94,7 +95,9 @@ pub fn run() {
             notes_obsidian::realign_lecture_notes,
             notes_obsidian::list_lecture_notes,
             notes_obsidian::obsidian::configure_obsidian_vault,
-            notes_obsidian::obsidian::get_obsidian_status
+            notes_obsidian::obsidian::get_obsidian_status,
+            notes_obsidian::anki::export_flashcards_anki,
+            ocr::capture_frame_code_ocr
         ])
         .build(tauri::generate_context!())
     {

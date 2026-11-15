@@ -91,6 +91,7 @@ pub struct MountedLectureDto {
     pub last_position_sec: i64,
     pub duration_sec: i64,
     pub force_h264: bool,
+    pub attachments_json: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -245,6 +246,7 @@ struct LectureMountContext {
     is_drm_protected: bool,
     offline_status: String,
     local_video_path: Option<String>,
+    attachments_json: String,
     portal_subdomain: String,
     keyring_service_key: String,
 }
@@ -320,6 +322,7 @@ fn load_lecture_mount_context(db: &Database, lecture_id: i64) -> AppResult<Lectu
                         l.is_drm_protected,
                         l.offline_status,
                         l.local_video_path,
+                        l.attachments_json,
                         c.is_drm_flagged,
                         a.portal_subdomain,
                         a.keyring_service_key
@@ -332,7 +335,7 @@ fn load_lecture_mount_context(db: &Database, lecture_id: i64) -> AppResult<Lectu
                 params![lecture_id],
                 |row| {
                     let lecture_drm: i64 = row.get(8)?;
-                    let course_drm: i64 = row.get(11)?;
+                    let course_drm: i64 = row.get(12)?;
                     Ok(LectureMountContext {
                         lecture_id: row.get(0)?,
                         course_id: row.get(1)?,
@@ -345,8 +348,9 @@ fn load_lecture_mount_context(db: &Database, lecture_id: i64) -> AppResult<Lectu
                         is_drm_protected: lecture_drm != 0 || course_drm != 0,
                         offline_status: row.get(9)?,
                         local_video_path: row.get(10)?,
-                        portal_subdomain: row.get(12)?,
-                        keyring_service_key: row.get(13)?,
+                        attachments_json: row.get(11)?,
+                        portal_subdomain: row.get(13)?,
+                        keyring_service_key: row.get(14)?,
                     })
                 },
             )
@@ -572,6 +576,7 @@ pub async fn mount_course_lecture(
         last_position_sec: context.last_position_sec,
         duration_sec: context.duration_sec,
         force_h264,
+        attachments_json: context.attachments_json,
     };
 
     {
@@ -1155,6 +1160,7 @@ mod tests {
             last_position_sec: 0,
             duration_sec: 300,
             force_h264: false,
+            attachments_json: "[]".to_string(),
         }
     }
 

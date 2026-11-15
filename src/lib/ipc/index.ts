@@ -2,19 +2,28 @@ import { Channel, invoke } from '@tauri-apps/api/core';
 import type {
 	AccountDto,
 	AccountType,
+	AnkiExportReportDto,
 	BackdropStatus,
 	DownloadRequestDto,
 	DownloaderSettingsDto,
+	DualSubtitlesDto,
 	LogicalRect,
 	MissingFilesAuditReport,
 	MountedLectureDto,
+	NoteDto,
+	NoteInputDto,
+	ObsidianVaultStatusDto,
+	OcrResultDto,
 	PlaybackTickResult,
 	PlayerAction,
 	QueueAction,
 	QueueTelemetryDto,
+	RealignmentReportDto,
 	RelocateArchiveReport,
+	SubtitleSyncResultDto,
 	SyncProgress,
 	TranscodeResultDto,
+	TwoPointAnchorDto,
 	VaultToggleReport
 } from '../types';
 
@@ -29,6 +38,7 @@ export const PIP_SYNC_EVENT = 'lectra://pip-sync';
 export const PIP_READY_EVENT = 'lectra://pip-ready';
 export const TRAY_TOGGLE_PIP_EVENT = 'lectra://tray-toggle-pip';
 export const TRAY_TOGGLE_DOWNLOADS_EVENT = 'lectra://tray-toggle-downloads';
+export const OBSIDIAN_NOTE_UPDATED_EVENT = 'lectra://obsidian-note-updated';
 
 export interface OpenLoginWebviewArgs {
 	label: string;
@@ -165,4 +175,75 @@ export function toggleCourseVaultEncryption(
 
 export function transcodeLectureHevc(lectureId: number): Promise<TranscodeResultDto> {
 	return invoke<TranscodeResultDto>('transcode_lecture_hevc', { lectureId });
+}
+
+export function getDualSubtitles(
+	lectureId: number,
+	primaryLang: string,
+	secondaryLang?: string | null
+): Promise<DualSubtitlesDto> {
+	const trimmedSecondary = secondaryLang?.trim();
+	return invoke<DualSubtitlesDto>('get_dual_subtitles', {
+		lectureId,
+		primaryLang,
+		secondaryLang: trimmedSecondary ? trimmedSecondary : null
+	});
+}
+
+export function shiftSubtitleWaveformSync(
+	lectureId: number,
+	lang: string,
+	twoPointAnchor: TwoPointAnchorDto
+): Promise<SubtitleSyncResultDto> {
+	return invoke<SubtitleSyncResultDto>('shift_subtitle_waveform_sync', {
+		lectureId,
+		lang,
+		twoPointAnchor
+	});
+}
+
+export function saveAnchoredNote(input: NoteInputDto): Promise<NoteDto> {
+	return invoke<NoteDto>('save_anchored_note', {
+		input: {
+			id: input.id ?? null,
+			lecture_id: input.lecture_id,
+			position_sec: input.position_sec,
+			transcript_anchor_text: input.transcript_anchor_text ?? null,
+			note_type: input.note_type,
+			markdown_body: input.markdown_body,
+			screenshot_path: input.screenshot_path ?? null
+		}
+	});
+}
+
+export function realignLectureNotes(lectureId: number): Promise<RealignmentReportDto> {
+	return invoke<RealignmentReportDto>('realign_lecture_notes', { lectureId });
+}
+
+export function listLectureNotes(lectureId: number): Promise<NoteDto[]> {
+	return invoke<NoteDto[]>('list_lecture_notes', { lectureId });
+}
+
+export function configureObsidianVault(vaultPath: string): Promise<ObsidianVaultStatusDto> {
+	return invoke<ObsidianVaultStatusDto>('configure_obsidian_vault', { vaultPath });
+}
+
+export function getObsidianStatus(): Promise<ObsidianVaultStatusDto> {
+	return invoke<ObsidianVaultStatusDto>('get_obsidian_status');
+}
+
+export function captureFrameCodeOcr(
+	lectureId: number,
+	timestampSec: number,
+	imageBytes?: number[] | null
+): Promise<OcrResultDto> {
+	return invoke<OcrResultDto>('capture_frame_code_ocr', {
+		lectureId,
+		timestampSec,
+		imageBytes: imageBytes ?? null
+	});
+}
+
+export function exportFlashcardsAnki(courseId: number): Promise<AnkiExportReportDto> {
+	return invoke<AnkiExportReportDto>('export_flashcards_anki', { courseId });
 }

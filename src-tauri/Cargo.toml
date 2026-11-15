@@ -41,7 +41,11 @@ keyring = { version = "3.6", features = ["windows-native"] }
 url = "2"
 reqwest = { version = "0.12", default-features = false, features = ["cookies", "json", "stream", "rustls-tls"] }
 notify-debouncer-full = "0.8"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+ocrs = "0.14"
+rten = "0.28"
+zip = { version = "2", default-features = false, features = ["deflate"] }
 
 [target.'cfg(windows)'.dependencies]
 window-vibrancy = "0.8"
-windows = { version = "0.61", features = ["Foundation", "Media", "Media_Playback", "Networking_Connectivity", "Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
+windows = { version = "0.61", features = ["Foundation", "Globalization", "Graphics_Imaging", "Media", "Media_Ocr", "Media_Playback", "Networking_Connectivity", "Storage_Streams", "Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }

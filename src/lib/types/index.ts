@@ -1,5 +1,6 @@
 export const SESSION_OR_CLOUDFLARE_CHALLENGE_CODE = 'SESSION_OR_CLOUDFLARE_CHALLENGE';
 export const DRM_PROTECTED_LIVE_ONLY_CODE = 'DRM_PROTECTED_LIVE_ONLY';
+export const DRM_BLACK_FRAME_DETECTED_CODE = 'DRM_BLACK_FRAME_DETECTED';
 
 export interface AppErrorPayload {
 	code: string;
@@ -53,6 +54,7 @@ export interface MountedLectureDto {
 	last_position_sec: number;
 	duration_sec: number;
 	force_h264: boolean;
+	attachments_json: string;
 }
 
 export type PlayerAction =
@@ -169,6 +171,120 @@ export interface TranscodeResultDto {
 	transcoded_bytes: number;
 	saved_bytes: number;
 	output_path: string;
+}
+
+export interface SubtitleCueDto {
+	id: number;
+	lecture_id: number;
+	lang: string;
+	start_ms: number;
+	end_ms: number;
+	raw_text: string;
+	repaired_text: string;
+}
+
+export interface DualSubtitlesDto {
+	lecture_id: number;
+	primary_lang: string;
+	secondary_lang: string | null;
+	primary_cues: SubtitleCueDto[];
+	secondary_cues: SubtitleCueDto[];
+	available_langs: string[];
+}
+
+export interface TwoPointAnchorDto {
+	first_original_ms: number;
+	first_target_ms: number;
+	second_original_ms: number;
+	second_target_ms: number;
+}
+
+export interface SubtitleSyncResultDto {
+	lecture_id: number;
+	lang: string;
+	cues_updated: number;
+	scale: number;
+	offset_ms: number;
+}
+
+export type NoteType = 'note' | 'highlight' | 'ocr_code';
+
+export interface NoteDto {
+	id: string;
+	course_id: number;
+	lecture_id: number;
+	position_sec: number;
+	transcript_anchor_text: string | null;
+	note_type: NoteType;
+	markdown_body: string;
+	screenshot_path: string | null;
+	obsidian_rel_path: string | null;
+	updated_at: number;
+}
+
+export interface NoteInputDto {
+	id?: string | null;
+	lecture_id: number;
+	position_sec: number;
+	transcript_anchor_text?: string | null;
+	note_type: NoteType;
+	markdown_body: string;
+	screenshot_path?: string | null;
+}
+
+export interface NoteRealignmentEntry {
+	note_id: string;
+	old_position_sec: number;
+	new_position_sec: number;
+	similarity_score: number;
+}
+
+export interface RealignmentReportDto {
+	lecture_id: number;
+	notes_checked: number;
+	realigned: NoteRealignmentEntry[];
+}
+
+export interface ObsidianVaultStatusDto {
+	configured: boolean;
+	vault_path: string | null;
+	synced_notes: number;
+	watching: boolean;
+}
+
+export interface ObsidianNoteUpdatedEvent {
+	note_id: string;
+	path: string;
+}
+
+export interface OcrResultDto {
+	lecture_id: number;
+	timestamp_sec: number;
+	engine_used: string;
+	extracted_text: string;
+	saved_note_id: string | null;
+}
+
+export interface AnkiExportReportDto {
+	course_id: number;
+	cards_exported: number;
+	tsv_path: string;
+	apkg_path: string;
+}
+
+export interface ActiveSubtitlesSnapshot {
+	primaryText: string | null;
+	secondaryText: string | null;
+	primaryLang: string;
+	secondaryLang: string | undefined;
+}
+
+export interface LectureAttachmentItem {
+	id: string;
+	title: string;
+	filename: string | null;
+	url: string | null;
+	assetType: string | null;
 }
 
 export function isAppErrorPayload(value: unknown): value is AppErrorPayload {
