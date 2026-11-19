@@ -287,6 +287,87 @@ export interface LectureAttachmentItem {
 	assetType: string | null;
 }
 
+export type CourseSortBy =
+	| 'last_accessed'
+	| 'title'
+	| 'duration_asc'
+	| 'duration_desc'
+	| 'rating_desc'
+	| 'completion_desc'
+	| 'roadmap_order';
+
+export type OfflineStatus =
+	| 'none'
+	| 'queued'
+	| 'downloading'
+	| 'complete'
+	| 'missing_files'
+	| 'error';
+
+export type LectureAssetType = 'Video' | 'Article' | 'Quiz' | 'CodingExercise';
+
+export interface CourseFilterDto {
+	account_id?: string | null;
+	search?: string | null;
+	drm_only?: boolean | null;
+	offline_only?: boolean | null;
+	min_rating?: number | null;
+	sort_by?: CourseSortBy | null;
+	limit?: number | null;
+	offset?: number | null;
+}
+
+export interface CourseSummaryDto {
+	id: number;
+	account_id: string;
+	title: string;
+	instructor_name: string | null;
+	thumbnail_url: string | null;
+	total_duration_sec: number;
+	avg_rating: number;
+	completion_ratio: number;
+	is_drm_flagged: boolean;
+	local_vault_encrypted: boolean;
+	local_storage_path: string | null;
+	roadmap_order: number | null;
+	last_accessed_at: number | null;
+	total_lectures: number;
+	completed_lectures: number;
+	offline_lectures: number;
+	missing_files_count: number;
+}
+
+export interface LectureRowDto {
+	id: number;
+	section_id: number;
+	course_id: number;
+	account_id: string;
+	object_index: number;
+	title: string;
+	asset_type: LectureAssetType;
+	duration_sec: number;
+	last_position_sec: number;
+	is_completed: boolean;
+	is_drm_protected: boolean;
+	offline_status: OfflineStatus;
+	local_video_path: string | null;
+}
+
+export interface SectionCurriculumDto {
+	id: number;
+	course_id: number;
+	account_id: string;
+	object_index: number;
+	title: string;
+	is_pruned: boolean;
+	lectures: LectureRowDto[];
+}
+
+export interface CourseCurriculumDto {
+	course: CourseSummaryDto;
+	sections: SectionCurriculumDto[];
+}
+
 export function isAppErrorPayload(value: unknown): value is AppErrorPayload {
 	if (typeof value !== 'object' || value === null) {
 		return false;

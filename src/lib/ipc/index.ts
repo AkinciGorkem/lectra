@@ -4,6 +4,9 @@ import type {
 	AccountType,
 	AnkiExportReportDto,
 	BackdropStatus,
+	CourseCurriculumDto,
+	CourseFilterDto,
+	CourseSummaryDto,
 	DownloadRequestDto,
 	DownloaderSettingsDto,
 	DualSubtitlesDto,
@@ -246,4 +249,53 @@ export function captureFrameCodeOcr(
 
 export function exportFlashcardsAnki(courseId: number): Promise<AnkiExportReportDto> {
 	return invoke<AnkiExportReportDto>('export_flashcards_anki', { courseId });
+}
+
+export function queryCourses(filter: CourseFilterDto = {}): Promise<CourseSummaryDto[]> {
+	return invoke<CourseSummaryDto[]>('query_courses', {
+		filter: {
+			account_id: filter.account_id ?? null,
+			search: filter.search ?? null,
+			drm_only: filter.drm_only ?? null,
+			offline_only: filter.offline_only ?? null,
+			min_rating: filter.min_rating ?? null,
+			sort_by: filter.sort_by ?? null,
+			limit: filter.limit ?? null,
+			offset: filter.offset ?? null
+		}
+	});
+}
+
+export function getCourseCurriculum(
+	courseId: number,
+	accountId: string
+): Promise<CourseCurriculumDto> {
+	return invoke<CourseCurriculumDto>('get_course_curriculum', {
+		courseId,
+		accountId
+	});
+}
+
+export function toggleSectionPruned(sectionId: number, pruned: boolean): Promise<number> {
+	return invoke<number>('toggle_section_pruned', {
+		sectionId,
+		pruned
+	});
+}
+
+export function resetCourseProgress(courseId: number, accountId: string): Promise<void> {
+	return invoke<void>('reset_course_progress', {
+		courseId,
+		accountId
+	});
+}
+
+export function updateRoadmapOrder(
+	accountId: string,
+	orderedCourseIds: number[]
+): Promise<void> {
+	return invoke<void>('update_roadmap_order', {
+		accountId,
+		orderedCourseIds
+	});
 }

@@ -3,6 +3,7 @@ pub mod auth;
 pub mod db;
 pub mod downloader;
 pub mod error;
+pub mod library;
 pub mod notes_obsidian;
 pub mod ocr;
 pub mod pip;
@@ -97,7 +98,12 @@ pub fn run() {
             notes_obsidian::obsidian::configure_obsidian_vault,
             notes_obsidian::obsidian::get_obsidian_status,
             notes_obsidian::anki::export_flashcards_anki,
-            ocr::capture_frame_code_ocr
+            ocr::capture_frame_code_ocr,
+            library::query_courses,
+            library::get_course_curriculum,
+            library::toggle_section_pruned,
+            library::reset_course_progress,
+            library::update_roadmap_order
         ])
         .build(tauri::generate_context!())
     {

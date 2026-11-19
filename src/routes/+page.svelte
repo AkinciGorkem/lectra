@@ -2,10 +2,13 @@
 	import { isTauri } from '@tauri-apps/api/core';
 	import { emit, emitTo, listen, type UnlistenFn } from '@tauri-apps/api/event';
 	import { untrack } from 'svelte';
-	import { BookOpen } from 'lucide-svelte';
+	import { BarChart3, LayoutGrid, MonitorPlay } from 'lucide-svelte';
 	import DownloadsDrawer from '../lib/components/downloads/DownloadsDrawer.svelte';
 	import AccountSwitcher from '../lib/components/library/AccountSwitcher.svelte';
+	import LibraryView from '../lib/components/library/LibraryView.svelte';
 	import PlayerStage from '../lib/components/player/PlayerStage.svelte';
+	import ActivityRail from '../lib/components/sidebar/ActivityRail.svelte';
+	import CurriculumSidebar from '../lib/components/sidebar/CurriculumSidebar.svelte';
 	import Titlebar from '../lib/components/titlebar/Titlebar.svelte';
 	import WorkspacePane from '../lib/components/workspace/WorkspacePane.svelte';
 	import {
@@ -22,6 +25,7 @@
 	} from '../lib/ipc';
 	import { accountsStore } from '../lib/state/accounts.svelte';
 	import { downloadsStore } from '../lib/state/downloads.svelte';
+	import { libraryStore } from '../lib/state/library.svelte';
 	import { overlayStore } from '../lib/state/overlay.svelte';
 	import { playerStore } from '../lib/state/player.svelte';
 	import type {
@@ -44,9 +48,13 @@
 		primaryLang: 'EN',
 		secondaryLang: undefined
 	});
+	let prevSyncing = false;
+	let accountsReady = $state(false);
 
 	const backdropClass = $derived(backdrop.mica_applied ? 'mica-active' : 'mica-fallback');
-	const workspaceLabel = $derived(accountsStore.activeAccount?.label ?? 'Workspace');
+	const workspaceLabel = $derived(
+		libraryStore.selectedCourse?.title ?? accountsStore.activeAccount?.label ?? 'Workspace'
+	);
 
 	function pushPipSnapshot(): void {
 		if (!isTauri() || !pipActive) {
@@ -100,6 +108,9 @@
 
 			if (active) {
 				await Promise.all([accountsStore.loadAccounts(), downloadsStore.init()]);
+				if (active) {
+					accountsReady = true;
+				}
 			}
 		}
 
@@ -134,7 +145,49 @@
 	});
 
 	$effect(() => {
+		const accountId = accountsStore.activeAccountId;
+		if (!isTauri() || !accountsReady) {
+			return;
+		}
+		void libraryStore.loadCourses(accountId);
+	});
+
+	$effect(() => {
+		const isSyncing = accountsStore.syncing;
+		if (prevSyncing && !isSyncing && isTauri()) {
+			void libraryStore.loadCourses(accountsStore.activeAccountId);
+			if (libraryStore.selectedCourseId !== null && libraryStore.selectedAccountId !== null) {
+				void libraryStore.selectCourse(
+					libraryStore.selectedCourseId,
+					libraryStore.selectedAccountId,
+					false
+				);
+			}
+		}
+		prevSyncing = isSyncing;
+	});
+
+	$effect(() => {
 		pushPipSnapshot();
+	});
+
+	$effect(() => {
+		const onKeyDown = (event: KeyboardEvent): void => {
+			if (
+				(event.ctrlKey || event.metaKey) &&
+				!event.altKey &&
+				!event.shiftKey &&
+				event.key.toLowerCase() === 'b'
+			) {
+				event.preventDefault();
+				libraryStore.toggleSidebar();
+			}
+		};
+
+		window.addEventListener('keydown', onKeyDown);
+		return () => {
+			window.removeEventListener('keydown', onKeyDown);
+		};
 	});
 
 	async function handleToggleShortcutLock(): Promise<void> {
@@ -196,38 +249,68 @@
 		}}
 	/>
 
-	<main class="grid min-h-0 flex-1 grid-cols-[260px_minmax(0,1fr)_320px] divide-x divide-[var(--border-subtle)]">
-		<aside class="flex min-h-0 flex-col bg-transparent">
-			<div class="flex items-center gap-2 border-b border-[var(--border-subtle)] px-4 py-3 text-xs font-medium tracking-wide text-[var(--text-secondary)] uppercase">
-				<BookOpen class="h-3.5 w-3.5 text-[var(--accent-primary)]" />
-				<span>Curriculum</span>
-			</div>
-			<div class="flex flex-1 flex-col items-center justify-center gap-2 px-5 text-center">
-				<p class="text-sm font-medium text-[var(--text-primary)]">No course loaded</p>
-				<p class="text-xs leading-relaxed text-[var(--text-secondary)]">
-					{#if accountsStore.activeAccount}
-						Sync {accountsStore.activeAccount.label} ({accountsStore.activeAccount.portal_subdomain}.udemy.com)
-						to pull courses and curriculum into your local library.
-					{:else}
-						Connect a Udemy account above to sync your library and browse lessons here.
-					{/if}
-				</p>
-			</div>
-		</aside>
+	<main class="flex min-h-0 flex-1 overflow-hidden">
+		<ActivityRail />
 
-		<section class="fluent-surface-base flex min-h-0 flex-col">
-			<PlayerStage
-				primarySubtitle={activeSubtitles.primaryText}
-				secondarySubtitle={activeSubtitles.secondaryText}
-				primaryLang={activeSubtitles.primaryLang}
-				secondaryLang={activeSubtitles.secondaryLang}
-			/>
-		</section>
+		{#if libraryStore.activeView === 'workspace'}
+			<div class="flex min-h-0 min-w-0 flex-1 overflow-hidden">
+				{#if libraryStore.sidebarOpen}
+					<CurriculumSidebar />
+				{/if}
 
-		<WorkspacePane
-			onActiveSubtitlesChange={(snapshot) => {
-				activeSubtitles = snapshot;
-			}}
-		/>
+				<section class="fluent-surface-base flex min-h-0 min-w-0 flex-1 flex-col">
+					<PlayerStage
+						primarySubtitle={activeSubtitles.primaryText}
+						secondarySubtitle={activeSubtitles.secondaryText}
+						primaryLang={activeSubtitles.primaryLang}
+						secondaryLang={activeSubtitles.secondaryLang}
+					/>
+				</section>
+
+				<div class="flex min-h-0 w-[320px] shrink-0 flex-col border-l border-[var(--border-subtle)]">
+					<WorkspacePane
+						onActiveSubtitlesChange={(snapshot) => {
+							activeSubtitles = snapshot;
+						}}
+					/>
+				</div>
+			</div>
+		{:else if libraryStore.activeView === 'library'}
+			<LibraryView />
+		{:else}
+			<section
+				aria-label="Study analytics"
+				class="fluent-surface-base flex min-h-0 min-w-0 flex-1 flex-col items-center justify-center gap-4 p-8 text-center"
+			>
+				<div class="fluent-card flex h-12 w-12 items-center justify-center rounded-xl">
+					<BarChart3 class="h-5 w-5 text-[var(--accent-primary)]" />
+				</div>
+				<div class="max-w-md space-y-1">
+					<h1 class="text-base font-semibold text-[var(--text-primary)]">Study Analytics</h1>
+					<p class="text-xs leading-relaxed text-[var(--text-secondary)]">
+						Tracking {libraryStore.courses.length} synced courses across your local SQLite
+						library. Detailed streak heatmaps and study velocity charts live here.
+					</p>
+				</div>
+				<div class="flex items-center gap-2">
+					<button
+						type="button"
+						onclick={() => libraryStore.setView('library')}
+						class="fluent-btn-accent inline-flex h-8 items-center gap-1.5 rounded-[6px] px-3 text-xs font-semibold transition-colors"
+					>
+						<LayoutGrid class="h-3.5 w-3.5" />
+						<span>Open Library</span>
+					</button>
+					<button
+						type="button"
+						onclick={() => libraryStore.setView('workspace')}
+						class="inline-flex h-8 items-center gap-1.5 rounded-[6px] border border-[var(--border-subtle)] bg-[var(--surface-elevated)] px-3 text-xs font-medium text-[var(--text-primary)] transition-colors hover:bg-[var(--surface-hover)]"
+					>
+						<MonitorPlay class="h-3.5 w-3.5" />
+						<span>Back to Player</span>
+					</button>
+				</div>
+			</section>
+		{/if}
 	</main>
 </div>
