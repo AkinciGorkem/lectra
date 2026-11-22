@@ -20,6 +20,7 @@ const RRF_K: f64 = 60.0;
 const SEARCH_CANDIDATE_LIMIT: usize = 64;
 const SEARCH_RESULT_LIMIT: usize = 25;
 const MIN_SEMANTIC_SIMILARITY: f32 = 0.05;
+const MIN_L2_NORM: f32 = 1e-8;
 const WORD_HASH_SLOTS: usize = 8;
 const TRIGRAM_HASH_SLOTS: usize = 4;
 const WORD_FEATURE_WEIGHT: f32 = 1.5;
@@ -350,6 +351,7 @@ impl StaticEmbeddingModel {
         for value in &mut pooled {
             *value *= inv_count;
         }
+        l2_normalize_in_place(&mut pooled);
         pooled
     }
 
@@ -481,13 +483,54 @@ fn project_subword_token(token: &str, out: &mut [f32]) {
 
     // Scale each OOV token vector to unit L2 length so long words with many trigrams
     // do not drown out short technical terms during mean-pooling.
-    let norm = out.iter().map(|&v| v * v).sum::<f32>().sqrt();
-    if norm > f32::EPSILON {
-        let inv_norm = 1.0_f32 / norm;
-        for value in out.iter_mut() {
-            *value *= inv_norm;
-        }
+    l2_normalize_in_place(out);
+}
+
+pub fn l2_normalize_in_place(vec: &mut [f32]) -> bool {
+    let norm = vec.iter().map(|&v| v * v).sum::<f32>().sqrt();
+    if !norm.is_finite() || norm <= MIN_L2_NORM {
+        return false;
     }
+
+    let inv_norm = 1.0_f32 / norm;
+    for value in vec.iter_mut() {
+        *value *= inv_norm;
+    }
+    true
+}
+
+#[must_use]
+pub fn dot_product_le_bytes(query_unit: &[f32], blob: &[u8]) -> Option<f32> {
+    if query_unit.len().checked_mul(4) != Some(blob.len()) {
+        return None;
+    }
+
+    let (q_quads, q_rem) = query_unit.as_chunks::<4>();
+    let (b_quads, b_rem) = blob.as_chunks::<16>();
+
+    let mut acc0 = 0.0_f32;
+    let mut acc1 = 0.0_f32;
+    let mut acc2 = 0.0_f32;
+    let mut acc3 = 0.0_f32;
+
+    for (q, b) in q_quads.iter().zip(b_quads.iter()) {
+        let v0 = f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+        let v1 = f32::from_le_bytes([b[4], b[5], b[6], b[7]]);
+        let v2 = f32::from_le_bytes([b[8], b[9], b[10], b[11]]);
+        let v3 = f32::from_le_bytes([b[12], b[13], b[14], b[15]]);
+        acc0 += q[0] * v0;
+        acc1 += q[1] * v1;
+        acc2 += q[2] * v2;
+        acc3 += q[3] * v3;
+    }
+
+    let mut sum = (acc0 + acc1) + (acc2 + acc3);
+    let (b_tail, _) = b_rem.as_chunks::<4>();
+    for (&q, &b) in q_rem.iter().zip(b_tail.iter()) {
+        sum += q * f32::from_le_bytes(b);
+    }
+
+    Some(sum)
 }
 
 #[must_use]
@@ -727,91 +770,186 @@ fn search_fts_candidates(
     Ok(candidates)
 }
 
+struct TopSemanticRow {
+    score: f32,
+    course_id: i64,
+    lecture_id: i64,
+    timestamp_ms: i64,
+    second_bucket: i64,
+    snippet: String,
+}
+
+fn cmp_semantic_rank(
+    a_score: f32,
+    a_lecture_id: i64,
+    a_timestamp_ms: i64,
+    b_score: f32,
+    b_lecture_id: i64,
+    b_timestamp_ms: i64,
+) -> std::cmp::Ordering {
+    a_score
+        .total_cmp(&b_score)
+        .then_with(|| b_lecture_id.cmp(&a_lecture_id))
+        .then_with(|| b_timestamp_ms.cmp(&a_timestamp_ms))
+}
+
+fn find_worst_semantic_idx(items: &[TopSemanticRow]) -> Option<usize> {
+    items
+        .iter()
+        .enumerate()
+        .min_by(|(_, a), (_, b)| {
+            cmp_semantic_rank(
+                a.score,
+                a.lecture_id,
+                a.timestamp_ms,
+                b.score,
+                b.lecture_id,
+                b.timestamp_ms,
+            )
+        })
+        .map(|(idx, _)| idx)
+}
+
 fn search_semantic_candidates(
     db: &Database,
     model: &StaticEmbeddingModel,
     query: &str,
     limit: usize,
 ) -> AppResult<Vec<RankedCandidate>> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+
     let query_vec = model.embed_text(query);
     if query_vec.iter().all(|&v| v.abs() <= f32::EPSILON) {
         return Ok(Vec::new());
     }
 
-    let mut scored: Vec<RankedCandidate> = db.with_conn(|conn| {
-        let mut stmt = conn.prepare(
-            "SELECT sc.lecture_id, l.course_id, sc.start_ms, sc.repaired_text, sc.raw_text, sc.embedding_blob
+    let mut top: Vec<TopSemanticRow> = db.with_conn(|conn| {
+        let mut stmt = conn.prepare_cached(
+            "SELECT sc.embedding_blob, sc.lecture_id, l.course_id, sc.start_ms, sc.repaired_text, sc.raw_text
              FROM subtitle_cues sc
              JOIN lectures l ON l.id = sc.lecture_id
              WHERE sc.embedding_blob IS NOT NULL",
         )?;
 
-        let rows = stmt.query_map([], |row| {
-            Ok((
-                row.get::<_, i64>(0)?,
-                row.get::<_, i64>(1)?,
-                row.get::<_, i64>(2)?,
-                row.get::<_, String>(3)?,
-                row.get::<_, String>(4)?,
-                row.get::<_, Vec<u8>>(5)?,
-            ))
-        })?;
+        let mut rows = stmt.query([])?;
+        let mut heap: Vec<TopSemanticRow> = Vec::with_capacity(limit);
+        let mut worst_idx: Option<usize> = None;
 
-        let mut matches = Vec::new();
-        for row_res in rows {
-            let (lecture_id, course_id, start_ms, repaired_text, raw_text, blob) = row_res?;
-            let Some(cue_vec) = decode_embedding(&blob) else {
+        while let Some(row) = rows.next()? {
+            let rusqlite::types::ValueRef::Blob(blob) = row.get_ref(0)? else {
                 continue;
             };
-            if cue_vec.len() != query_vec.len() {
+            let Some(raw_sim) = dot_product_le_bytes(&query_vec, blob) else {
                 continue;
-            }
-            let sim = cosine_similarity(&query_vec, &cue_vec);
+            };
+            let sim = raw_sim.clamp(-1.0, 1.0);
             if sim < MIN_SEMANTIC_SIMILARITY {
                 continue;
             }
-            let snippet = if repaired_text.trim().is_empty() {
-                raw_text
+
+            if let Some(wi) = worst_idx {
+                if sim < heap[wi].score {
+                    continue;
+                }
+            }
+
+            let lecture_id: i64 = row.get(1)?;
+            let timestamp_ms: i64 = row.get(3)?;
+            if let Some(wi) = worst_idx {
+                let worst = &heap[wi];
+                if !cmp_semantic_rank(
+                    sim,
+                    lecture_id,
+                    timestamp_ms,
+                    worst.score,
+                    worst.lecture_id,
+                    worst.timestamp_ms,
+                )
+                .is_gt()
+                {
+                    continue;
+                }
+            }
+
+            let second_bucket = timestamp_ms.max(0) / 1_000;
+            let existing_idx = heap
+                .iter()
+                .position(|h| h.lecture_id == lecture_id && h.second_bucket == second_bucket);
+            if let Some(idx) = existing_idx {
+                let existing = &heap[idx];
+                if !cmp_semantic_rank(
+                    sim,
+                    lecture_id,
+                    timestamp_ms,
+                    existing.score,
+                    existing.lecture_id,
+                    existing.timestamp_ms,
+                )
+                .is_gt()
+                {
+                    continue;
+                }
+            }
+
+            let course_id: i64 = row.get(2)?;
+            let repaired: String = row.get(4)?;
+            let snippet = if repaired.trim().is_empty() {
+                row.get(5)?
             } else {
-                repaired_text
+                repaired
             };
-            matches.push(RankedCandidate {
-                source_type: SUBTITLE_SOURCE_TYPE.to_string(),
+            let entry = TopSemanticRow {
+                score: sim,
                 course_id,
                 lecture_id,
-                timestamp_ms: start_ms,
+                timestamp_ms,
+                second_bucket,
                 snippet,
-                raw_score: f64::from(sim),
-            });
-        }
+            };
 
-        Ok(matches)
-    })?;
-
-    scored.sort_by(|a, b| {
-        b.raw_score
-            .total_cmp(&a.raw_score)
-            .then_with(|| a.lecture_id.cmp(&b.lecture_id))
-            .then_with(|| a.timestamp_ms.cmp(&b.timestamp_ms))
-    });
-
-    let mut seen = HashSet::with_capacity(scored.len().min(limit));
-    let mut deduped = Vec::with_capacity(scored.len().min(limit));
-    for candidate in scored {
-        let key = dedupe_key(
-            &candidate.source_type,
-            candidate.lecture_id,
-            candidate.timestamp_ms,
-        );
-        if seen.insert(key) {
-            deduped.push(candidate);
-            if deduped.len() >= limit {
-                break;
+            if let Some(idx) = existing_idx {
+                heap[idx] = entry;
+                if worst_idx == Some(idx) {
+                    worst_idx = find_worst_semantic_idx(&heap);
+                }
+            } else if let Some(wi) = worst_idx {
+                heap[wi] = entry;
+                worst_idx = find_worst_semantic_idx(&heap);
+            } else {
+                heap.push(entry);
+                if heap.len() == limit {
+                    worst_idx = find_worst_semantic_idx(&heap);
+                }
             }
         }
-    }
 
-    Ok(deduped)
+        Ok(heap)
+    })?;
+
+    top.sort_by(|a, b| {
+        cmp_semantic_rank(
+            b.score,
+            b.lecture_id,
+            b.timestamp_ms,
+            a.score,
+            a.lecture_id,
+            a.timestamp_ms,
+        )
+    });
+
+    Ok(top
+        .into_iter()
+        .map(|item| RankedCandidate {
+            source_type: SUBTITLE_SOURCE_TYPE.to_string(),
+            course_id: item.course_id,
+            lecture_id: item.lecture_id,
+            timestamp_ms: item.timestamp_ms,
+            snippet: item.snippet,
+            raw_score: f64::from(item.score),
+        })
+        .collect())
 }
 
 fn enrich_results_with_titles(
@@ -824,7 +962,7 @@ fn enrich_results_with_titles(
 
     let lecture_ids: HashSet<i64> = fused.iter().map(|item| item.lecture_id).collect();
     let metadata: HashMap<i64, (i64, String, String)> = db.with_conn(|conn| {
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT l.course_id, l.title, c.title
              FROM lectures l
              JOIN courses c ON c.id = l.course_id AND c.account_id = l.account_id
@@ -1197,5 +1335,244 @@ CSS flexbox distributes horizontal spacing across responsive cards
         assert!(search_library_in_db(&db, &model, "   ", SearchMode::Hybrid)
             .unwrap()
             .is_empty());
+    }
+
+    #[test]
+    fn embed_text_outputs_unit_norm_and_dot_product_matches_cosine_similarity() {
+        let mut raw = vec![3.0_f32, 4.0];
+        assert!(l2_normalize_in_place(&mut raw));
+        assert!((raw[0] - 0.6).abs() < 1e-6);
+        assert!((raw[1] - 0.8).abs() < 1e-6);
+
+        let mut zero = vec![0.0_f32; 4];
+        assert!(!l2_normalize_in_place(&mut zero));
+        assert_eq!(zero, vec![0.0_f32; 4]);
+
+        let mut tiny = vec![1e-10_f32, -1e-10];
+        assert!(!l2_normalize_in_place(&mut tiny));
+        assert_eq!(tiny, vec![1e-10_f32, -1e-10]);
+
+        let hash_model = StaticEmbeddingModel::fallback_hash(DEFAULT_EMBEDDING_DIM);
+        let a = hash_model.embed_text("Rust ownership lifetimes and borrow checker");
+        let b = hash_model.embed_text("Shared references borrow stack memory safely");
+        let norm_a = a.iter().map(|v| v * v).sum::<f32>().sqrt();
+        let norm_b = b.iter().map(|v| v * v).sum::<f32>().sqrt();
+        assert!(
+            (norm_a - 1.0).abs() < 1e-5,
+            "expected hash embed norm ~1.0, got {norm_a}"
+        );
+        assert!(
+            (norm_b - 1.0).abs() < 1e-5,
+            "expected hash embed norm ~1.0, got {norm_b}"
+        );
+
+        let blob_b = encode_embedding(&b);
+        let dot = dot_product_le_bytes(&a, &blob_b).unwrap();
+        let cos = cosine_similarity(&a, &b);
+        assert!(
+            (dot - cos).abs() < 1e-5,
+            "expected dot ({dot}) to match cosine ({cos}) within 1e-5"
+        );
+        assert_eq!(dot_product_le_bytes(&a, &blob_b[..blob_b.len() - 4]), None);
+        assert_eq!(dot_product_le_bytes(&a, &[0, 1, 2]), None);
+
+        let mut vocab = HashMap::new();
+        vocab.insert(
+            "rust".to_string(),
+            vec![3.0, -4.0, 2.0, 1.0, 5.0, -2.0, 0.5],
+        );
+        vocab.insert(
+            "memory".to_string(),
+            vec![1.0, 2.5, -3.0, 4.0, -1.5, 3.0, 2.0],
+        );
+        vocab.insert(
+            "allocator".to_string(),
+            vec![2.0, 1.0, 4.0, -2.0, 3.5, 1.0, -1.5],
+        );
+        let vocab_model = StaticEmbeddingModel::from_vocab(7, vocab).unwrap();
+
+        let va = vocab_model.embed_text("rust memory");
+        let vb = vocab_model.embed_text("memory allocator");
+        let norm_va = va.iter().map(|v| v * v).sum::<f32>().sqrt();
+        let norm_vb = vb.iter().map(|v| v * v).sum::<f32>().sqrt();
+        assert!(
+            (norm_va - 1.0).abs() < 1e-5,
+            "expected vocab embed norm ~1.0, got {norm_va}"
+        );
+        assert!(
+            (norm_vb - 1.0).abs() < 1e-5,
+            "expected vocab embed norm ~1.0, got {norm_vb}"
+        );
+
+        let blob_vb = encode_embedding(&vb);
+        let vocab_dot = dot_product_le_bytes(&va, &blob_vb).unwrap();
+        let vocab_cos = cosine_similarity(&va, &vb);
+        assert!(
+            (vocab_dot - vocab_cos).abs() < 1e-5,
+            "expected vocab dot ({vocab_dot}) to match cosine ({vocab_cos}) within 1e-5"
+        );
+    }
+
+    #[test]
+    fn hybrid_search_over_3000_cues_completes_under_50ms() {
+        let db = Database::open_in_memory().unwrap();
+        let model = StaticEmbeddingModel::fallback_hash(DEFAULT_EMBEDDING_DIM);
+
+        let courses: &[(i64, &str)] = &[
+            (1, "Rust Systems Programming"),
+            (2, "SQLite Storage Internals"),
+            (3, "Distributed Consensus Architecture"),
+            (4, "Modern Frontend Engineering"),
+            (5, "Container Networking and Security"),
+        ];
+
+        let domain_templates: &[&str] = &[
+            "Exploring thread scheduling primitives and stack frame layout across modules",
+            "Measuring page cache eviction behavior under sequential write heavy workloads",
+            "Comparing heartbeat intervals across replicated state machine clusters in production",
+            "Refactoring component composition patterns to minimize unnecessary layout recalculations",
+            "Configuring packet filtering rules and virtual bridge interfaces for isolated services",
+            "Profiling heap allocation hotspots during streaming parser execution paths",
+            "Inspecting btree leaf splits and overflow page pointers in embedded databases",
+            "Handling network partitions and split brain recovery across multi region nodes",
+            "Optimizing viewport rendering pipelines with CSS grid template tracks and gaps",
+            "Auditing mutual TLS certificate rotation schedules across ingress gateways",
+        ];
+
+        let target_cues: &[(i64, i64, &str, &str)] = &[
+            (
+                101,
+                1,
+                "Rust borrow checker enforces exclusive mutable references and prevents data races",
+                "borrow checker exclusive mutable references",
+            ),
+            (
+                202,
+                2,
+                "SQLite write ahead logging enables concurrent readers alongside checkpointing writers",
+                "sqlite write ahead logging checkpointing",
+            ),
+            (
+                303,
+                3,
+                "Raft leader election requires randomized timeout intervals and majority quorum votes",
+                "raft leader election majority quorum",
+            ),
+            (
+                404,
+                4,
+                "React reconciliation diffs virtual fiber trees before committing DOM mutations",
+                "react reconciliation virtual fiber trees",
+            ),
+            (
+                505,
+                5,
+                "Linux cgroups and namespaces isolate container memory limits and process trees",
+                "linux cgroups namespaces container memory",
+            ),
+        ];
+
+        db.with_tx(|tx| {
+            tx.execute(
+                "INSERT INTO accounts (id, label, account_type, portal_subdomain, keyring_service_key)
+                 VALUES ('acc-bench', 'Bench', 'personal', 'www', 'lectra/acc-bench')",
+                [],
+            )?;
+
+            for &(course_id, title) in courses {
+                tx.execute(
+                    "INSERT INTO courses (id, account_id, title, instructor_name)
+                     VALUES (?1, 'acc-bench', ?2, 'Bench Instructor')",
+                    params![course_id, title],
+                )?;
+                tx.execute(
+                    "INSERT INTO sections (id, course_id, account_id, object_index, title)
+                     VALUES (?1, ?2, 'acc-bench', 1, 'Core Curriculum')",
+                    params![course_id, course_id],
+                )?;
+                for offset in 0..6_i64 {
+                    let lecture_id = course_id * 100 + offset + 1;
+                    tx.execute(
+                        "INSERT INTO lectures (id, section_id, course_id, account_id, object_index, title, asset_type, duration_sec)
+                         VALUES (?1, ?2, ?3, 'acc-bench', ?4, ?5, 'Video', 900)",
+                        params![
+                            lecture_id,
+                            course_id,
+                            course_id,
+                            offset + 1,
+                            format!("{title} — Lecture {}", offset + 1)
+                        ],
+                    )?;
+                }
+            }
+
+            let mut cue_stmt = tx.prepare(
+                "INSERT INTO subtitle_cues (lecture_id, lang, start_ms, end_ms, raw_text, repaired_text, embedding_blob)
+                 VALUES (?1, 'en', ?2, ?3, ?4, ?4, ?5)",
+            )?;
+            let mut fts_stmt = tx.prepare(
+                "INSERT INTO library_search_fts (source_type, course_id, lecture_id, timestamp_ms, content)
+                 VALUES ('subtitle', ?1, ?2, ?3, ?4)",
+            )?;
+
+            let mut inserted = 0usize;
+            for &(course_id, _) in courses {
+                for offset in 0..6_i64 {
+                    let lecture_id = course_id * 100 + offset + 1;
+                    for cue_idx in 0..100_i64 {
+                        let start_ms = cue_idx * 4_000;
+                        let end_ms = start_ms + 3_500;
+                        let text = target_cues
+                            .iter()
+                            .find(|&&(target_lec, _, _, _)| {
+                                cue_idx == 42 && target_lec == lecture_id
+                            })
+                            .map(|&(_, _, cue_text, _)| cue_text.to_string())
+                            .unwrap_or_else(|| {
+                                format!(
+                                    "{} episode {} segment {}",
+                                    domain_templates
+                                        [(inserted + cue_idx as usize) % domain_templates.len()],
+                                    lecture_id,
+                                    cue_idx
+                                )
+                            });
+                        let embedding = model.embed_text(&text);
+                        let blob = encode_embedding(&embedding);
+                        cue_stmt.execute(params![lecture_id, start_ms, end_ms, &text, blob])?;
+                        fts_stmt.execute(params![course_id, lecture_id, start_ms, &text])?;
+                        inserted += 1;
+                    }
+                }
+            }
+            assert_eq!(inserted, 3_000);
+            Ok(())
+        })
+        .unwrap();
+
+        let _ = search_library_in_db(&db, &model, "warmup page cache", SearchMode::Hybrid).unwrap();
+
+        for &(expected_lecture_id, expected_course_id, _, query) in target_cues {
+            let started = std::time::Instant::now();
+            let results = search_library_in_db(&db, &model, query, SearchMode::Hybrid).unwrap();
+            let elapsed = started.elapsed();
+
+            assert!(
+                !results.is_empty(),
+                "expected non-empty hybrid results for query '{query}'"
+            );
+            assert_eq!(
+                results[0].lecture_id, expected_lecture_id,
+                "expected lecture {expected_lecture_id} at rank 0 for query '{query}', got {:?}",
+                results[0]
+            );
+            assert_eq!(results[0].course_id, expected_course_id);
+            assert_eq!(results[0].match_source, "hybrid");
+            assert!(
+                elapsed < std::time::Duration::from_millis(50),
+                "hybrid search over 3,000 cues for '{query}' took {:.2}ms (budget: < 50ms)",
+                elapsed.as_secs_f64() * 1_000.0
+            );
+        }
     }
 }
