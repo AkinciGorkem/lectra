@@ -368,6 +368,22 @@ export interface CourseCurriculumDto {
 	sections: SectionCurriculumDto[];
 }
 
+export type SearchMode = 'lexical' | 'semantic' | 'hybrid';
+
+export type SearchMatchSource = 'fts5' | 'semantic' | 'hybrid';
+
+export interface SearchResultDto {
+	source_type: string;
+	course_id: number;
+	course_title: string;
+	lecture_id: number;
+	lecture_title: string;
+	timestamp_ms: number;
+	snippet: string;
+	score: number;
+	match_source: SearchMatchSource;
+}
+
 export function isAppErrorPayload(value: unknown): value is AppErrorPayload {
 	if (typeof value !== 'object' || value === null) {
 		return false;

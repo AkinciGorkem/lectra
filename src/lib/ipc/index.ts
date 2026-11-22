@@ -23,6 +23,8 @@ import type {
 	QueueTelemetryDto,
 	RealignmentReportDto,
 	RelocateArchiveReport,
+	SearchMode,
+	SearchResultDto,
 	SubtitleSyncResultDto,
 	SyncProgress,
 	TranscodeResultDto,
@@ -297,5 +299,12 @@ export function updateRoadmapOrder(
 	return invoke<void>('update_roadmap_order', {
 		accountId,
 		orderedCourseIds
+	});
+}
+
+export function searchLibrary(query: string, mode: SearchMode): Promise<SearchResultDto[]> {
+	return invoke<SearchResultDto[]>('search_library', {
+		query,
+		mode
 	});
 }

@@ -8,6 +8,7 @@ pub mod notes_obsidian;
 pub mod ocr;
 pub mod pip;
 pub mod player_bridge;
+pub mod search_ai;
 pub mod sidecars;
 pub mod smtc;
 pub mod state;
@@ -103,7 +104,8 @@ pub fn run() {
             library::get_course_curriculum,
             library::toggle_section_pruned,
             library::reset_course_progress,
-            library::update_roadmap_order
+            library::update_roadmap_order,
+            search_ai::search_library
         ])
         .build(tauri::generate_context!())
     {

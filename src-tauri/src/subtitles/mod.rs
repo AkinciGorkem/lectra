@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::db::Database;
 use crate::error::{AppError, AppResult};
+use crate::search_ai::{encode_embedding, StaticEmbeddingModel};
 use crate::state::AppState;
 
 const SUBTITLE_FTS_SOURCE: &str = "subtitle";
@@ -588,6 +589,17 @@ pub fn ingest_lecture_subtitles(
     lang: &str,
     raw_content: &str,
 ) -> AppResult<usize> {
+    let default_model = StaticEmbeddingModel::default();
+    ingest_lecture_subtitles_with_embedder(db, &default_model, lecture_id, lang, raw_content)
+}
+
+pub fn ingest_lecture_subtitles_with_embedder(
+    db: &Database,
+    embedder: &StaticEmbeddingModel,
+    lecture_id: i64,
+    lang: &str,
+    raw_content: &str,
+) -> AppResult<usize> {
     let normalized_lang = lang.trim();
     if normalized_lang.is_empty() {
         return Err(AppError::InvalidInput(
@@ -596,6 +608,13 @@ pub fn ingest_lecture_subtitles(
     }
 
     let parsed = parse_subtitles(raw_content);
+    let embedded_cues: Vec<(&ParsedSubtitleCue, Vec<u8>)> = parsed
+        .iter()
+        .map(|cue| {
+            let blob = encode_embedding(&embedder.embed_text(cue_export_text(cue)));
+            (cue, blob)
+        })
+        .collect();
 
     db.with_tx(|tx| {
         let course_id = require_lecture_course_id(tx, lecture_id)?;
@@ -607,11 +626,11 @@ pub fn ingest_lecture_subtitles(
 
         {
             let mut insert_stmt = tx.prepare(
-                "INSERT INTO subtitle_cues (lecture_id, lang, start_ms, end_ms, raw_text, repaired_text)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                "INSERT INTO subtitle_cues (lecture_id, lang, start_ms, end_ms, raw_text, repaired_text, embedding_blob)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             )?;
 
-            for cue in &parsed {
+            for (cue, embedding_blob) in &embedded_cues {
                 insert_stmt.execute(params![
                     lecture_id,
                     normalized_lang,
@@ -619,6 +638,7 @@ pub fn ingest_lecture_subtitles(
                     cue.end_ms,
                     cue.raw_text,
                     cue.repaired_text,
+                    embedding_blob,
                 ])?;
             }
         }

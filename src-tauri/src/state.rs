@@ -15,6 +15,7 @@ use crate::downloader::DownloaderRuntime;
 use crate::error::{AppError, AppResult};
 use crate::notes_obsidian::obsidian::ObsidianSyncState;
 use crate::player_bridge::ActivePlayerState;
+use crate::search_ai::StaticEmbeddingModel;
 use crate::windowing::BackdropStatus;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -166,6 +167,7 @@ pub struct AppState {
     pub downloader_settings: Arc<RwLock<DownloaderSettings>>,
     pub downloader: Arc<DownloaderRuntime>,
     pub obsidian: Arc<ObsidianSyncState>,
+    pub embedder: Arc<StaticEmbeddingModel>,
     pub backdrop_status: Arc<RwLock<BackdropStatus>>,
     pub player: Arc<RwLock<ActivePlayerState>>,
 }
@@ -199,6 +201,7 @@ impl AppState {
             archive_dir: data_dir.join("archives"),
             ..DownloaderSettings::default()
         };
+        let embedder = Arc::new(StaticEmbeddingModel::load_default(&data_dir));
 
         Self {
             data_dir,
@@ -211,6 +214,7 @@ impl AppState {
             downloader_settings: Arc::new(RwLock::new(downloader_settings)),
             downloader: Arc::new(DownloaderRuntime::new()),
             obsidian: Arc::new(ObsidianSyncState::new()),
+            embedder,
             backdrop_status: Arc::new(RwLock::new(BackdropStatus::fallback())),
             player: Arc::new(RwLock::new(ActivePlayerState::default())),
         }

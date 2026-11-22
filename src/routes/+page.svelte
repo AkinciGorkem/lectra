@@ -3,6 +3,7 @@
 	import { emit, emitTo, listen, type UnlistenFn } from '@tauri-apps/api/event';
 	import { untrack } from 'svelte';
 	import { BarChart3, LayoutGrid, MonitorPlay } from 'lucide-svelte';
+	import CommandPalette from '../lib/components/command-palette/CommandPalette.svelte';
 	import DownloadsDrawer from '../lib/components/downloads/DownloadsDrawer.svelte';
 	import AccountSwitcher from '../lib/components/library/AccountSwitcher.svelte';
 	import LibraryView from '../lib/components/library/LibraryView.svelte';
@@ -42,6 +43,7 @@
 	let backdrop = $state<BackdropStatus>(FALLBACK_BACKDROP);
 	let shortcutLocked = $state(false);
 	let pipActive = $state(false);
+	let paletteOpen = $state(false);
 	let activeSubtitles = $state<ActiveSubtitlesSnapshot>({
 		primaryText: null,
 		secondaryText: null,
@@ -177,6 +179,17 @@
 				(event.ctrlKey || event.metaKey) &&
 				!event.altKey &&
 				!event.shiftKey &&
+				event.key.toLowerCase() === 'k'
+			) {
+				event.preventDefault();
+				paletteOpen = !paletteOpen;
+				return;
+			}
+
+			if (
+				(event.ctrlKey || event.metaKey) &&
+				!event.altKey &&
+				!event.shiftKey &&
 				event.key.toLowerCase() === 'b'
 			) {
 				event.preventDefault();
@@ -226,6 +239,9 @@
 		{pipActive}
 		downloadsOpen={downloadsStore.drawerOpen}
 		activeDownloadsCount={downloadsStore.activeAndPendingCount}
+		onOpenPalette={() => {
+			paletteOpen = true;
+		}}
 		onToggleShortcutLock={() => {
 			void handleToggleShortcutLock();
 		}}
@@ -234,6 +250,13 @@
 		}}
 		onToggleDownloads={() => {
 			downloadsStore.toggleDrawer();
+		}}
+	/>
+
+	<CommandPalette
+		open={paletteOpen}
+		onClose={() => {
+			paletteOpen = false;
 		}}
 	/>
 
