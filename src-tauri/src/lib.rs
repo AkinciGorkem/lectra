@@ -105,7 +105,8 @@ pub fn run() {
             library::toggle_section_pruned,
             library::reset_course_progress,
             library::update_roadmap_order,
-            search_ai::search_library
+            search_ai::search_library,
+            search_ai::whisper::run_offline_whisper
         ])
         .build(tauri::generate_context!())
     {

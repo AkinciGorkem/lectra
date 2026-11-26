@@ -13,6 +13,7 @@
 		FileCode2,
 		FolderSync,
 		Highlighter,
+		Mic,
 		NotebookPen,
 		Paperclip,
 		RefreshCw,
@@ -33,6 +34,7 @@
 		getObsidianStatus,
 		listLectureNotes,
 		realignLectureNotes,
+		runOfflineWhisper,
 		saveAnchoredNote,
 		shiftSubtitleWaveformSync
 	} from '../../ipc';
@@ -51,7 +53,9 @@
 		type ObsidianNoteUpdatedEvent,
 		type ObsidianVaultStatusDto,
 		type OcrResultDto,
-		type SubtitleCueDto
+		type SubtitleCueDto,
+		type WhisperModelSize,
+		type WhisperProgress
 	} from '../../types';
 
 	type WorkspaceTab = 'notes' | 'ocr' | 'transcript' | 'attachments';
@@ -75,6 +79,13 @@
 		ocr_code:
 			'border-[var(--accent-primary)]/40 bg-[var(--accent-subtle)] text-[var(--accent-primary)]'
 	};
+
+	const WHISPER_MODEL_OPTIONS: ReadonlyArray<{ value: WhisperModelSize; label: string }> = [
+		{ value: 'tiny', label: 'Tiny (ggml-tiny.bin)' },
+		{ value: 'base', label: 'Base (ggml-base.bin)' },
+		{ value: 'small', label: 'Small (ggml-small.bin)' },
+		{ value: 'medium', label: 'Medium (ggml-medium.bin)' }
+	];
 
 	let { onActiveSubtitlesChange }: WorkspacePaneProps = $props();
 
@@ -120,7 +131,15 @@
 	let syncSecondOriginalSec = $state('60');
 	let syncSecondTargetSec = $state('60');
 
+	let whisperModelSize = $state<WhisperModelSize>('base');
+	let whisperBusy = $state(false);
+	let whisperProgress = $state<WhisperProgress | null>(null);
+	let whisperError = $state<string | null>(null);
+
 	const mounted = $derived(playerStore.mounted);
+	const canRunWhisper = $derived(
+		Boolean(mounted && !mounted.is_drm_protected && mounted.local_video_path)
+	);
 	const currentTimeSec = $derived(playerStore.currentTimeSec);
 	const currentTimeMs = $derived(Math.floor(Math.max(0, currentTimeSec) * 1000));
 
@@ -600,6 +619,48 @@
 		}
 	}
 
+	async function handleRunOfflineWhisper(): Promise<void> {
+		if (!mounted || !canRunWhisper || whisperBusy || !isTauri()) {
+			return;
+		}
+		const targetLectureId = mounted.lecture_id;
+		whisperBusy = true;
+		whisperError = null;
+		whisperProgress = {
+			lecture_id: targetLectureId,
+			stage: 'extracting_audio',
+			percent: 5,
+			cues_indexed: 0,
+			message: 'Starting offline Whisper transcription...'
+		};
+
+		try {
+			const finalProgress = await runOfflineWhisper(
+				targetLectureId,
+				whisperModelSize,
+				(progress) => {
+					if (playerStore.mounted?.lecture_id === targetLectureId) {
+						whisperProgress = progress;
+					}
+				}
+			);
+			if (playerStore.mounted?.lecture_id === targetLectureId) {
+				whisperProgress = finalProgress;
+				if (primaryCues.length === 0) {
+					primaryLang = 'en';
+				}
+				await loadSubtitlesForLecture(targetLectureId, primaryLang, secondaryLang);
+			}
+		} catch (err: unknown) {
+			if (playerStore.mounted?.lecture_id === targetLectureId) {
+				whisperProgress = null;
+				whisperError = formatAppError(err);
+			}
+		} finally {
+			whisperBusy = false;
+		}
+	}
+
 	$effect(() => {
 		onActiveSubtitlesChange?.({
 			primaryText: activePrimaryCue ? cueDisplayText(activePrimaryCue) : null,
@@ -624,6 +685,8 @@
 		ocrDrmWarning = null;
 		ocrError = null;
 		ankiReport = null;
+		whisperProgress = null;
+		whisperError = null;
 
 		if (lectureId === null) {
 			notes = [];
@@ -1342,6 +1405,95 @@
 						{syncStatusMessage}
 					</div>
 				{/if}
+
+				<div class="fluent-card flex flex-col gap-2 p-2.5">
+					<div class="flex items-center justify-between gap-2 text-[11px]">
+						<div class="flex items-center gap-1.5 font-medium text-[var(--text-primary)]">
+							<Mic class="h-3.5 w-3.5 text-[var(--accent-primary)]" />
+							<span>Offline Whisper Transcribe</span>
+						</div>
+						{#if whisperProgress}
+							<span class="font-mono text-[10px] text-[var(--accent-primary)]">
+								{whisperProgress.percent}%
+							</span>
+						{/if}
+					</div>
+
+					<div class="flex items-center gap-1.5">
+						<select
+							aria-label="Whisper model size"
+							disabled={whisperBusy || !canRunWhisper}
+							bind:value={whisperModelSize}
+							class="min-w-0 flex-1 rounded-[5px] border border-[var(--border-subtle)] bg-[var(--surface-base)] px-2 py-1 text-[11px] text-[var(--text-primary)] outline-none focus:border-[var(--accent-primary)] disabled:opacity-45"
+						>
+							{#each WHISPER_MODEL_OPTIONS as option (option.value)}
+								<option value={option.value}>{option.label}</option>
+							{/each}
+						</select>
+
+						<button
+							type="button"
+							disabled={whisperBusy || !canRunWhisper}
+							onclick={() => {
+								void handleRunOfflineWhisper();
+							}}
+							class="fluent-btn-accent shrink-0 rounded-[5px] px-2.5 py-1 text-[11px] font-medium disabled:opacity-40"
+						>
+							{whisperBusy ? 'Transcribing...' : 'Transcribe'}
+						</button>
+					</div>
+
+					{#if mounted && !canRunWhisper}
+						<p class="text-[10px] text-[var(--text-muted)]">
+							{mounted.is_drm_protected
+								? 'DRM-protected lectures are live-only and cannot be transcribed offline.'
+								: 'Download this lecture offline to enable local whisper.cpp transcription.'}
+						</p>
+					{/if}
+
+					{#if whisperProgress}
+						<div class="flex flex-col gap-1">
+							<div
+								role="progressbar"
+								aria-label="Offline Whisper transcription progress"
+								aria-valuenow={whisperProgress.percent}
+								aria-valuemin={0}
+								aria-valuemax={100}
+								class="h-1.5 w-full overflow-hidden rounded-full bg-white/[0.08]"
+							>
+								<div
+									class="h-full rounded-full bg-[var(--accent-primary)] transition-[width] duration-200"
+									style="width: {Math.max(0, Math.min(100, whisperProgress.percent))}%"
+								></div>
+							</div>
+							<p class="truncate text-[10px] text-[var(--text-secondary)]" title={whisperProgress.message}>
+								{whisperProgress.message}
+							</p>
+						</div>
+					{/if}
+
+					{#if whisperError}
+						<div
+							role="alert"
+							class="flex items-start justify-between gap-2 rounded-[6px] border border-[var(--status-danger-border)] bg-[var(--status-danger-bg)] px-2 py-1.5 text-[11px] text-[var(--status-danger)]"
+						>
+							<div class="flex min-w-0 items-start gap-1.5">
+								<TriangleAlert class="mt-0.5 h-3 w-3 shrink-0" />
+								<span class="break-words">{whisperError}</span>
+							</div>
+							<button
+								type="button"
+								aria-label="Dismiss Whisper error"
+								onclick={() => {
+									whisperError = null;
+								}}
+								class="rounded p-0.5 hover:bg-white/10"
+							>
+								<X class="h-3 w-3" />
+							</button>
+						</div>
+					{/if}
+				</div>
 
 				{#if !mounted}
 					<p class="py-4 text-center text-xs text-[var(--text-muted)]">

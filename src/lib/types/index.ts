@@ -384,6 +384,16 @@ export interface SearchResultDto {
 	match_source: SearchMatchSource;
 }
 
+export type WhisperModelSize = 'tiny' | 'base' | 'small' | 'medium';
+
+export interface WhisperProgress {
+	lecture_id: number;
+	stage: string;
+	percent: number;
+	cues_indexed: number;
+	message: string;
+}
+
 export function isAppErrorPayload(value: unknown): value is AppErrorPayload {
 	if (typeof value !== 'object' || value === null) {
 		return false;

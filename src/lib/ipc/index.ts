@@ -29,7 +29,9 @@ import type {
 	SyncProgress,
 	TranscodeResultDto,
 	TwoPointAnchorDto,
-	VaultToggleReport
+	VaultToggleReport,
+	WhisperModelSize,
+	WhisperProgress
 } from '../types';
 
 export const WEBVIEW_READY_EVENT = 'lectra://webview-ready';
@@ -306,5 +308,18 @@ export function searchLibrary(query: string, mode: SearchMode): Promise<SearchRe
 	return invoke<SearchResultDto[]>('search_library', {
 		query,
 		mode
+	});
+}
+
+export function runOfflineWhisper(
+	lectureId: number,
+	modelSize: WhisperModelSize,
+	onProgress: (progress: WhisperProgress) => void
+): Promise<WhisperProgress> {
+	const channel = new Channel<WhisperProgress>(onProgress);
+	return invoke<WhisperProgress>('run_offline_whisper', {
+		lectureId,
+		modelSize,
+		onProgress: channel
 	});
 }
