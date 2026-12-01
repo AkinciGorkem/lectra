@@ -1,3 +1,4 @@
+pub mod analytics;
 pub mod api;
 pub mod auth;
 pub mod db;
@@ -106,7 +107,10 @@ pub fn run() {
             library::reset_course_progress,
             library::update_roadmap_order,
             search_ai::search_library,
-            search_ai::whisper::run_offline_whisper
+            search_ai::whisper::run_offline_whisper,
+            analytics::get_study_heatmap,
+            analytics::export_portfolio_markdown,
+            analytics::record_pomodoro_completed
         ])
         .build(tauri::generate_context!())
     {

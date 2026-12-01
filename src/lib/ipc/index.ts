@@ -19,12 +19,14 @@ import type {
 	OcrResultDto,
 	PlaybackTickResult,
 	PlayerAction,
+	PortfolioExportDto,
 	QueueAction,
 	QueueTelemetryDto,
 	RealignmentReportDto,
 	RelocateArchiveReport,
 	SearchMode,
 	SearchResultDto,
+	StudyHeatmapDto,
 	SubtitleSyncResultDto,
 	SyncProgress,
 	TranscodeResultDto,
@@ -322,4 +324,16 @@ export function runOfflineWhisper(
 		modelSize,
 		onProgress: channel
 	});
+}
+
+export function getStudyHeatmap(year: number): Promise<StudyHeatmapDto> {
+	return invoke<StudyHeatmapDto>('get_study_heatmap', { year });
+}
+
+export function exportPortfolioMarkdown(courseIds: number[]): Promise<PortfolioExportDto> {
+	return invoke<PortfolioExportDto>('export_portfolio_markdown', { courseIds });
+}
+
+export function recordPomodoroCompleted(courseId: number): Promise<number> {
+	return invoke<number>('record_pomodoro_completed', { courseId });
 }

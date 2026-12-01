@@ -2,7 +2,7 @@
 	import { isTauri } from '@tauri-apps/api/core';
 	import { emit, emitTo, listen, type UnlistenFn } from '@tauri-apps/api/event';
 	import { untrack } from 'svelte';
-	import { BarChart3, LayoutGrid, MonitorPlay } from 'lucide-svelte';
+	import AnalyticsPanel from '../lib/components/analytics/AnalyticsPanel.svelte';
 	import CommandPalette from '../lib/components/command-palette/CommandPalette.svelte';
 	import DownloadsDrawer from '../lib/components/downloads/DownloadsDrawer.svelte';
 	import AccountSwitcher from '../lib/components/library/AccountSwitcher.svelte';
@@ -10,6 +10,7 @@
 	import PlayerStage from '../lib/components/player/PlayerStage.svelte';
 	import ActivityRail from '../lib/components/sidebar/ActivityRail.svelte';
 	import CurriculumSidebar from '../lib/components/sidebar/CurriculumSidebar.svelte';
+	import PomodoroWidget from '../lib/components/titlebar/PomodoroWidget.svelte';
 	import Titlebar from '../lib/components/titlebar/Titlebar.svelte';
 	import WorkspacePane from '../lib/components/workspace/WorkspacePane.svelte';
 	import {
@@ -52,10 +53,14 @@
 	});
 	let prevSyncing = false;
 	let accountsReady = $state(false);
+	let analyticsRefreshTick = $state(0);
 
 	const backdropClass = $derived(backdrop.mica_applied ? 'mica-active' : 'mica-fallback');
 	const workspaceLabel = $derived(
 		libraryStore.selectedCourse?.title ?? accountsStore.activeAccount?.label ?? 'Workspace'
+	);
+	const activePomodoroCourseId = $derived(
+		playerStore.mounted?.course_id ?? libraryStore.selectedCourseId ?? 0
 	);
 
 	function pushPipSnapshot(): void {
@@ -251,7 +256,16 @@
 		onToggleDownloads={() => {
 			downloadsStore.toggleDrawer();
 		}}
-	/>
+	>
+		{#snippet pomodoro()}
+			<PomodoroWidget
+				courseId={activePomodoroCourseId}
+				onPomodoroCompleted={() => {
+					analyticsRefreshTick += 1;
+				}}
+			/>
+		{/snippet}
+	</Titlebar>
 
 	<CommandPalette
 		open={paletteOpen}
@@ -301,39 +315,7 @@
 		{:else if libraryStore.activeView === 'library'}
 			<LibraryView />
 		{:else}
-			<section
-				aria-label="Study analytics"
-				class="fluent-surface-base flex min-h-0 min-w-0 flex-1 flex-col items-center justify-center gap-4 p-8 text-center"
-			>
-				<div class="fluent-card flex h-12 w-12 items-center justify-center rounded-xl">
-					<BarChart3 class="h-5 w-5 text-[var(--accent-primary)]" />
-				</div>
-				<div class="max-w-md space-y-1">
-					<h1 class="text-base font-semibold text-[var(--text-primary)]">Study Analytics</h1>
-					<p class="text-xs leading-relaxed text-[var(--text-secondary)]">
-						Tracking {libraryStore.courses.length} synced courses across your local SQLite
-						library. Detailed streak heatmaps and study velocity charts live here.
-					</p>
-				</div>
-				<div class="flex items-center gap-2">
-					<button
-						type="button"
-						onclick={() => libraryStore.setView('library')}
-						class="fluent-btn-accent inline-flex h-8 items-center gap-1.5 rounded-[6px] px-3 text-xs font-semibold transition-colors"
-					>
-						<LayoutGrid class="h-3.5 w-3.5" />
-						<span>Open Library</span>
-					</button>
-					<button
-						type="button"
-						onclick={() => libraryStore.setView('workspace')}
-						class="inline-flex h-8 items-center gap-1.5 rounded-[6px] border border-[var(--border-subtle)] bg-[var(--surface-elevated)] px-3 text-xs font-medium text-[var(--text-primary)] transition-colors hover:bg-[var(--surface-hover)]"
-					>
-						<MonitorPlay class="h-3.5 w-3.5" />
-						<span>Back to Player</span>
-					</button>
-				</div>
-			</section>
+			<AnalyticsPanel refreshTick={analyticsRefreshTick} />
 		{/if}
 	</main>
 </div>

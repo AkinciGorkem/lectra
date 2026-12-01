@@ -394,6 +394,31 @@ export interface WhisperProgress {
 	message: string;
 }
 
+export interface StudyHeatmapDayDto {
+	day_iso: string;
+	watched_seconds: number;
+	pomodoros_completed: number;
+	intensity_level: number;
+}
+
+export interface StudyHeatmapDto {
+	year: number;
+	total_watched_seconds: number;
+	total_pomodoros: number;
+	active_days: number;
+	longest_streak_days: number;
+	current_streak_days: number;
+	days: StudyHeatmapDayDto[];
+}
+
+export interface PortfolioExportDto {
+	markdown: string;
+	courses_included: number;
+	total_watched_seconds: number;
+	total_completed_lectures: number;
+	saved_path: string | null;
+}
+
 export function isAppErrorPayload(value: unknown): value is AppErrorPayload {
 	if (typeof value !== 'object' || value === null) {
 		return false;
