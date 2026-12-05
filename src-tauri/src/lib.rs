@@ -3,6 +3,7 @@ pub mod api;
 pub mod auth;
 pub mod db;
 pub mod downloader;
+pub mod ecosystem;
 pub mod error;
 pub mod library;
 pub mod notes_obsidian;
@@ -58,6 +59,7 @@ pub fn run() {
             app.manage(state);
             downloader::worker::spawn_download_worker(app.handle());
             downloader::scheduler::spawn_night_and_metered_scheduler(app.handle());
+            ecosystem::server::spawn_local_server(app.handle());
             smtc::init_smtc(app.handle());
             smtc::register_global_media_shortcuts(app.handle());
             windowing::init_system_tray(app.handle())?;
@@ -110,7 +112,8 @@ pub fn run() {
             search_ai::whisper::run_offline_whisper,
             analytics::get_study_heatmap,
             analytics::export_portfolio_markdown,
-            analytics::record_pomodoro_completed
+            analytics::record_pomodoro_completed,
+            ecosystem::server::generate_local_pairing_token
         ])
         .build(tauri::generate_context!())
     {

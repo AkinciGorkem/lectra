@@ -45,6 +45,9 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg"]
 ocrs = "0.14"
 rten = "0.28"
 zip = { version = "2", default-features = false, features = ["deflate"] }
+axum = "0.8"
+tower-http = { version = "0.6", features = ["cors"] }
+subtle = "2.6"
 
 [target.'cfg(windows)'.dependencies]
 window-vibrancy = "0.8"
