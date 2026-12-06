@@ -1,0 +1,35 @@
+{
+  "manifest_version": 3,
+  "name": "Lectra Companion",
+  "version": "0.1.0",
+  "author": "AkinciGorkem",
+  "homepage_url": "https://github.com/AkinciGorkem/lectra",
+  "description": "Pair with your local Lectra workspace over 127.0.0.1:47720 for one-click course and lecture handoff.",
+  "permissions": [
+    "storage",
+    "activeTab"
+  ],
+  "host_permissions": [
+    "http://127.0.0.1:47720/*",
+    "https://*.udemy.com/*"
+  ],
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  },
+  "action": {
+    "default_title": "Lectra Companion",
+    "default_popup": "popup.html"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://*.udemy.com/course/*"
+      ],
+      "js": [
+        "content.js"
+      ],
+      "run_at": "document_idle"
+    }
+  ]
+}

@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Lectra Companion</title>
+    <link rel="stylesheet" href="popup.css" />
+  </head>
+  <body>
+    <main class="shell">
+      <header class="header">
+        <div class="brand">
+          <div class="brand-mark" aria-hidden="true">L</div>
+          <div class="brand-copy">
+            <h1 class="brand-title">Lectra Companion</h1>
+            <p id="endpoint-meta" class="brand-subtitle">127.0.0.1:47720</p>
+          </div>
+        </div>
+        <div id="connection-pill" class="pill pill-neutral" role="status" aria-live="polite">
+          <span class="pill-dot" aria-hidden="true"></span>
+          <span id="connection-label">Checking...</span>
+        </div>
+      </header>
+
+      <section class="card" aria-labelledby="course-card-heading">
+        <div class="card-header">
+          <span id="course-card-heading" class="section-label">Active Course</span>
+          <span id="lecture-badge" class="meta-badge" hidden></span>
+        </div>
+        <p id="course-title" class="course-title">Detecting active tab...</p>
+        <p id="course-meta" class="course-meta"></p>
+
+        <button id="handoff-btn" class="btn btn-accent" type="button" disabled>
+          Open in Lectra
+        </button>
+
+        <p id="handoff-feedback" class="feedback" role="status" aria-live="polite" hidden></p>
+      </section>
+
+      <details id="pairing-section" class="card pairing-panel">
+        <summary class="pairing-summary">
+          <span class="pairing-summary-left">
+            <span class="section-label">Pairing Token</span>
+            <span id="token-state" class="token-state">Not configured</span>
+          </span>
+          <svg class="chevron" viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
+            <path
+              fill="currentColor"
+              d="M4.22 6.22a.75.75 0 0 1 1.06 0L8 8.94l2.72-2.72a.75.75 0 1 1 1.06 1.06l-3.25 3.25a.75.75 0 0 1-1.06 0L4.22 7.28a.75.75 0 0 1 0-1.06Z"
+            />
+          </svg>
+        </summary>
+
+        <form id="pairing-form" class="pairing-body" novalidate>
+          <label class="field-label" for="token-input">
+            Local X-Lectra-Pairing-Token (hex)
+          </label>
+          <input
+            id="token-input"
+            class="text-input"
+            type="password"
+            autocomplete="off"
+            spellcheck="false"
+            placeholder="Paste token from Lectra Settings"
+          />
+
+          <div class="button-row">
+            <button id="save-token-btn" class="btn btn-accent btn-compact" type="submit">
+              Save
+            </button>
+            <button id="test-token-btn" class="btn btn-secondary btn-compact" type="button">
+              Test
+            </button>
+            <button id="clear-token-btn" class="btn btn-ghost btn-compact" type="button">
+              Clear
+            </button>
+          </div>
+
+          <p id="pairing-feedback" class="feedback" role="status" aria-live="polite" hidden></p>
+        </form>
+      </details>
+    </main>
+
+    <script src="popup.js" defer></script>
+  </body>
+</html>
