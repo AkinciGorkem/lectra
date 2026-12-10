@@ -60,6 +60,7 @@ pub fn run() {
             downloader::worker::spawn_download_worker(app.handle());
             downloader::scheduler::spawn_night_and_metered_scheduler(app.handle());
             ecosystem::server::spawn_local_server(app.handle());
+            ecosystem::clipboard::spawn_clipboard_watcher(app.handle());
             smtc::init_smtc(app.handle());
             smtc::register_global_media_shortcuts(app.handle());
             windowing::init_system_tray(app.handle())?;
@@ -113,7 +114,10 @@ pub fn run() {
             analytics::get_study_heatmap,
             analytics::export_portfolio_markdown,
             analytics::record_pomodoro_completed,
-            ecosystem::server::generate_local_pairing_token
+            ecosystem::server::generate_local_pairing_token,
+            ecosystem::wasm::list_wasm_plugins,
+            ecosystem::wasm::run_wasm_plugin_export,
+            ecosystem::discord::set_discord_presence_enabled
         ])
         .build(tauri::generate_context!())
     {

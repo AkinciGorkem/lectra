@@ -12,6 +12,7 @@ use crate::api::PendingWebviewFetches;
 use crate::auth::{CredentialStore, InMemoryCredentialStore, WindowsKeyringStore};
 use crate::db::Database;
 use crate::downloader::DownloaderRuntime;
+use crate::ecosystem::discord::DiscordPresenceManager;
 use crate::error::{AppError, AppResult};
 use crate::notes_obsidian::obsidian::ObsidianSyncState;
 use crate::player_bridge::ActivePlayerState;
@@ -166,6 +167,7 @@ pub struct AppState {
     pub pairing_token: Arc<RwLock<String>>,
     pub downloader_settings: Arc<RwLock<DownloaderSettings>>,
     pub downloader: Arc<DownloaderRuntime>,
+    pub discord: Arc<DiscordPresenceManager>,
     pub obsidian: Arc<ObsidianSyncState>,
     pub embedder: Arc<StaticEmbeddingModel>,
     pub backdrop_status: Arc<RwLock<BackdropStatus>>,
@@ -213,6 +215,7 @@ impl AppState {
             pairing_token: Arc::new(RwLock::new(generate_pairing_token())),
             downloader_settings: Arc::new(RwLock::new(downloader_settings)),
             downloader: Arc::new(DownloaderRuntime::new()),
+            discord: Arc::new(DiscordPresenceManager::new()),
             obsidian: Arc::new(ObsidianSyncState::new()),
             embedder,
             backdrop_status: Arc::new(RwLock::new(BackdropStatus::fallback())),
@@ -223,6 +226,7 @@ impl AppState {
     pub fn shutdown_all(&self) {
         self.tokens.cancel_all();
         self.webview_fetches.clear();
+        self.discord.shutdown();
     }
 
     pub fn is_shortcut_locked(&self) -> bool {

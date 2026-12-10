@@ -590,10 +590,13 @@ pub async fn mount_course_lecture(
         &app,
         &SmtcMetadata {
             title: dto.title.clone(),
-            subtitle: context.course_title,
+            subtitle: context.course_title.clone(),
             is_playing: false,
         },
     );
+    state
+        .discord
+        .update_activity(&context.course_title, &dto.title);
 
     Ok(dto)
 }
