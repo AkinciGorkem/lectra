@@ -415,6 +415,14 @@ pub fn run_wasm_plugin_export_sync(
     })
 }
 
+pub fn run_wasm_plugin_export_in_state(
+    state: &AppState,
+    plugin_id: &str,
+    course_id: i64,
+) -> AppResult<WasmExportResultDto> {
+    run_wasm_plugin_export_sync(&state.db, &state.data_dir, plugin_id, course_id)
+}
+
 #[tauri::command]
 pub fn list_wasm_plugins(state: tauri::State<'_, AppState>) -> AppResult<Vec<WasmPluginInfoDto>> {
     list_wasm_plugins_in_dir(&state.data_dir)
@@ -426,11 +434,10 @@ pub async fn run_wasm_plugin_export(
     plugin_id: String,
     course_id: i64,
 ) -> AppResult<WasmExportResultDto> {
-    let db = state.db.clone();
-    let data_dir = state.data_dir.clone();
+    let app_state = state.inner().clone();
 
     tokio::task::spawn_blocking(move || {
-        run_wasm_plugin_export_sync(&db, &data_dir, &plugin_id, course_id)
+        run_wasm_plugin_export_in_state(&app_state, &plugin_id, course_id)
     })
     .await
     .map_err(|err| AppError::WasmPlugin(format!("WASM export worker task failed: {err}")))?
