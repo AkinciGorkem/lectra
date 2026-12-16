@@ -5,16 +5,24 @@
 		LayoutGrid,
 		MonitorPlay,
 		PanelLeftClose,
-		PanelLeftOpen
+		PanelLeftOpen,
+		Settings
 	} from 'lucide-svelte';
 	import { downloadsStore } from '../../state/downloads.svelte';
 	import { libraryStore, type AppView } from '../../state/library.svelte';
+
+	interface ActivityRailProps {
+		settingsOpen?: boolean;
+		onOpenSettings?: () => void;
+	}
 
 	interface NavItem {
 		view: AppView;
 		label: string;
 		icon: typeof MonitorPlay;
 	}
+
+	let { settingsOpen = false, onOpenSettings }: ActivityRailProps = $props();
 
 	const NAV_ITEMS: readonly NavItem[] = [
 		{ view: 'workspace', label: 'Workspace (Player)', icon: MonitorPlay },
@@ -121,6 +129,19 @@
 						: downloadsStore.activeAndPendingCount}
 				</span>
 			{/if}
+		</button>
+
+		<button
+			type="button"
+			onclick={() => onOpenSettings?.()}
+			aria-pressed={settingsOpen}
+			aria-label="Ecosystem & App Settings"
+			title="Ecosystem & App Settings"
+			class="flex h-9 w-9 items-center justify-center rounded-[7px] transition-colors {settingsOpen
+				? 'bg-[var(--accent-subtle)] text-[var(--accent-primary)]'
+				: 'text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]'}"
+		>
+			<Settings class="h-4 w-4" />
 		</button>
 	</div>
 </nav>

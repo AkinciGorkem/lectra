@@ -1,10 +1,12 @@
 <script lang="ts">
 	import { isTauri } from '@tauri-apps/api/core';
 	import { emit, emitTo, listen, type UnlistenFn } from '@tauri-apps/api/event';
-	import { untrack } from 'svelte';
+	import { tick, untrack } from 'svelte';
 	import AnalyticsPanel from '../lib/components/analytics/AnalyticsPanel.svelte';
 	import CommandPalette from '../lib/components/command-palette/CommandPalette.svelte';
+	import ToastHost from '../lib/components/common/ToastHost.svelte';
 	import DownloadsDrawer from '../lib/components/downloads/DownloadsDrawer.svelte';
+	import EcosystemSettingsModal from '../lib/components/ecosystem/EcosystemSettingsModal.svelte';
 	import AccountSwitcher from '../lib/components/library/AccountSwitcher.svelte';
 	import LibraryView from '../lib/components/library/LibraryView.svelte';
 	import PlayerStage from '../lib/components/player/PlayerStage.svelte';
@@ -14,10 +16,13 @@
 	import Titlebar from '../lib/components/titlebar/Titlebar.svelte';
 	import WorkspacePane from '../lib/components/workspace/WorkspacePane.svelte';
 	import {
+		CLIPBOARD_COURSE_URL_EVENT,
+		HANDOFF_COURSE_URL_EVENT,
 		PIP_READY_EVENT,
 		PIP_STATE_EVENT,
 		PIP_SYNC_EVENT,
 		SHORTCUT_LOCK_CHANGED_EVENT,
+		SMTC_COMMAND_EVENT,
 		TRAY_TOGGLE_DOWNLOADS_EVENT,
 		TRAY_TOGGLE_PIP_EVENT,
 		WEBVIEW_READY_EVENT,
@@ -30,21 +35,30 @@
 	import { libraryStore } from '../lib/state/library.svelte';
 	import { overlayStore } from '../lib/state/overlay.svelte';
 	import { playerStore } from '../lib/state/player.svelte';
-	import type {
-		ActiveSubtitlesSnapshot,
-		BackdropStatus,
-		PipPlaybackSnapshot
+	import { toastStore } from '../lib/state/toasts.svelte';
+	import {
+		formatAppError,
+		type ActiveSubtitlesSnapshot,
+		type BackdropStatus,
+		type CourseSummaryDto,
+		type HandoffEventPayload,
+		type LogicalRect,
+		type ParsedHandoffUrl,
+		type PipPlaybackSnapshot,
+		type SmtcCommand
 	} from '../lib/types';
 
 	const FALLBACK_BACKDROP: BackdropStatus = {
 		mica_applied: false,
 		fallback_hex: '#292929'
 	};
+	const DEFAULT_STAGE_RECT: LogicalRect = { x: 0, y: 0, width: 800, height: 450 };
 
 	let backdrop = $state<BackdropStatus>(FALLBACK_BACKDROP);
 	let shortcutLocked = $state(false);
 	let pipActive = $state(false);
 	let paletteOpen = $state(false);
+	let settingsOpen = $state(false);
 	let activeSubtitles = $state<ActiveSubtitlesSnapshot>({
 		primaryText: null,
 		secondaryText: null,
@@ -62,6 +76,161 @@
 	const activePomodoroCourseId = $derived(
 		playerStore.mounted?.course_id ?? libraryStore.selectedCourseId ?? 0
 	);
+
+	function measureStageRect(): LogicalRect {
+		const el = document.getElementById('player-stage-anchor');
+		if (!el) {
+			return DEFAULT_STAGE_RECT;
+		}
+		const bounds = el.getBoundingClientRect();
+		if (bounds.width <= 0 || bounds.height <= 0) {
+			return DEFAULT_STAGE_RECT;
+		}
+		return {
+			x: bounds.left,
+			y: bounds.top,
+			width: bounds.width,
+			height: bounds.height
+		};
+	}
+
+	function slugifyTitle(title: string): string {
+		return title
+			.toLowerCase()
+			.replace(/[^a-z0-9]+/g, '-')
+			.replace(/^-+|-+$/g, '');
+	}
+
+	function findCourseBySlug(
+		courses: CourseSummaryDto[],
+		slug: string | null
+	): CourseSummaryDto | null {
+		if (!slug) {
+			return null;
+		}
+		const normalized = slugifyTitle(slug);
+		if (!normalized) {
+			return null;
+		}
+		const exact = courses.find((course) => slugifyTitle(course.title) === normalized);
+		if (exact) {
+			return exact;
+		}
+		if (normalized.length < 3) {
+			return null;
+		}
+		return (
+			courses.find((course) => {
+				const candidate = slugifyTitle(course.title);
+				return candidate.includes(normalized) || normalized.includes(candidate);
+			}) ?? null
+		);
+	}
+
+	async function openHandoffTarget(payload: HandoffEventPayload): Promise<void> {
+		libraryStore.setView('workspace');
+		libraryStore.setSidebarOpen(true);
+
+		const courses =
+			libraryStore.courses.length > 0
+				? libraryStore.courses
+				: await libraryStore.loadCourses(accountsStore.activeAccountId);
+		const matchedCourse = findCourseBySlug(courses, payload.course_slug);
+
+		if (
+			matchedCourse &&
+			(libraryStore.selectedCourseId !== matchedCourse.id ||
+				libraryStore.selectedAccountId !== matchedCourse.account_id)
+		) {
+			await libraryStore.selectCourse(matchedCourse.id, matchedCourse.account_id, true);
+		}
+
+		await tick();
+
+		if (payload.lecture_id !== null && payload.lecture_id > 0) {
+			const mounted = await playerStore.mountLecture(payload.lecture_id, measureStageRect());
+			if (mounted) {
+				if (libraryStore.selectedCourseId !== mounted.course_id) {
+					const ownerCourse = courses.find((course) => course.id === mounted.course_id);
+					if (ownerCourse) {
+						void libraryStore.selectCourse(ownerCourse.id, ownerCourse.account_id, true);
+					}
+				}
+				toastStore.success('Opened lecture in Workspace', mounted.title);
+				return;
+			}
+
+			playerStore.dismissError();
+			if (matchedCourse) {
+				toastStore.info(
+					'Opened course in Workspace',
+					`Lecture #${payload.lecture_id} is not synced locally yet; opened ${matchedCourse.title}.`
+				);
+				return;
+			}
+			toastStore.warning(
+				'Lecture not in local library',
+				`${payload.title ?? payload.course_slug ?? `Lecture #${payload.lecture_id}`} is not synced yet. Click Sync Now to import it.`
+			);
+			return;
+		}
+
+		if (matchedCourse) {
+			toastStore.success('Opened course in Workspace', matchedCourse.title);
+			return;
+		}
+
+		toastStore.info(
+			'Course not found in local library',
+			`${payload.title ?? payload.course_slug ?? payload.url} is not synced yet. Click Sync Now to import it.`
+		);
+	}
+
+	async function handleSmtcNavigation(command: SmtcCommand): Promise<void> {
+		if (command !== 'next' && command !== 'previous') {
+			return;
+		}
+		const curriculum = libraryStore.curriculum;
+		if (!curriculum) {
+			return;
+		}
+		const playableLectures = curriculum.sections
+			.filter((section) => !section.is_pruned)
+			.flatMap((section) => section.lectures);
+		if (playableLectures.length === 0) {
+			return;
+		}
+
+		const currentLectureId = playerStore.mounted?.lecture_id ?? null;
+		const currentIndex =
+			currentLectureId === null
+				? -1
+				: playableLectures.findIndex((lecture) => lecture.id === currentLectureId);
+
+		const targetIndex =
+			currentIndex === -1
+				? command === 'next'
+					? 0
+					: playableLectures.length - 1
+				: command === 'next'
+					? currentIndex + 1
+					: currentIndex - 1;
+
+		const targetLecture = playableLectures[targetIndex];
+		if (!targetLecture) {
+			toastStore.info(
+				command === 'next' ? 'Reached end of course' : 'Already at first lecture',
+				curriculum.course.title
+			);
+			return;
+		}
+
+		if (libraryStore.activeView !== 'workspace') {
+			libraryStore.setView('workspace');
+		}
+		await tick();
+		await playerStore.mountLecture(targetLecture.id, measureStageRect());
+	}
 
 	function pushPipSnapshot(): void {
 		if (!isTauri() || !pipActive) {
@@ -138,6 +307,29 @@
 		});
 		registerListener<unknown>(PIP_READY_EVENT, () => {
 			pushPipSnapshot();
+		});
+		registerListener<HandoffEventPayload>(HANDOFF_COURSE_URL_EVENT, (payload) => {
+			void openHandoffTarget(payload);
+		});
+		registerListener<ParsedHandoffUrl>(CLIPBOARD_COURSE_URL_EVENT, (payload) => {
+			const label = payload.course_slug
+				? payload.lecture_id
+					? `${payload.course_slug} · Lecture #${payload.lecture_id}`
+					: payload.course_slug
+				: payload.normalized_url;
+			toastStore.info('Udemy course URL copied', label, {
+				label: 'Open in Workspace',
+				onClick: () =>
+					openHandoffTarget({
+						url: payload.normalized_url,
+						title: null,
+						course_slug: payload.course_slug,
+						lecture_id: payload.lecture_id
+					})
+			});
+		});
+		registerListener<SmtcCommand>(SMTC_COMMAND_EVENT, (command) => {
+			void handleSmtcNavigation(command);
 		});
 
 		void initializeWorkspace();
@@ -216,8 +408,9 @@
 		}
 		try {
 			shortcutLocked = await setShortcutLock(nextLocked);
-		} catch {
+		} catch (err: unknown) {
 			shortcutLocked = !nextLocked;
+			toastStore.error('Shortcut lock failed', formatAppError(err));
 		}
 	}
 
@@ -228,8 +421,8 @@
 		}
 		try {
 			pipActive = await togglePipMode(nextEnabled);
-		} catch {
-			// Backend state event or next user toggle will reconcile.
+		} catch (err: unknown) {
+			toastStore.error('Mini PiP toggle failed', formatAppError(err));
 		}
 	}
 </script>
@@ -276,6 +469,13 @@
 
 	<DownloadsDrawer />
 
+	<EcosystemSettingsModal
+		open={settingsOpen}
+		onClose={() => {
+			settingsOpen = false;
+		}}
+	/>
+
 	<AccountSwitcher
 		onOverlayChange={(open) => {
 			if (open) {
@@ -287,7 +487,12 @@
 	/>
 
 	<main class="flex min-h-0 flex-1 overflow-hidden">
-		<ActivityRail />
+		<ActivityRail
+			{settingsOpen}
+			onOpenSettings={() => {
+				settingsOpen = !settingsOpen;
+			}}
+		/>
 
 		{#if libraryStore.activeView === 'workspace'}
 			<div class="flex min-h-0 min-w-0 flex-1 overflow-hidden">
@@ -318,4 +523,6 @@
 			<AnalyticsPanel refreshTick={analyticsRefreshTick} />
 		{/if}
 	</main>
+
+	<ToastHost />
 </div>

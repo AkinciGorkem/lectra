@@ -419,6 +419,49 @@ export interface PortfolioExportDto {
 	saved_path: string | null;
 }
 
+export type SmtcCommand = 'play' | 'pause' | 'next' | 'previous';
+
+export interface PairingTokenDto {
+	token: string;
+	endpoint: string;
+	header_name: string;
+}
+
+export interface WasmPluginInfoDto {
+	id: string;
+	name: string;
+	version: string;
+	description: string;
+	source: string;
+	entrypoint: string;
+}
+
+export interface WasmExportResultDto {
+	plugin_id: string;
+	course_id: number;
+	content: string;
+	saved_path: string | null;
+}
+
+export interface DiscordPresenceStatusDto {
+	enabled: boolean;
+	connected: boolean;
+}
+
+export interface HandoffEventPayload {
+	url: string;
+	title: string | null;
+	course_slug: string | null;
+	lecture_id: number | null;
+}
+
+export interface ParsedHandoffUrl {
+	normalized_url: string;
+	host: string;
+	course_slug: string | null;
+	lecture_id: number | null;
+}
+
 export function isAppErrorPayload(value: unknown): value is AppErrorPayload {
 	if (typeof value !== 'object' || value === null) {
 		return false;

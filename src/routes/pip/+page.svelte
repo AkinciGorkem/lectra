@@ -267,10 +267,11 @@
 			<div class="flex shrink-0 items-center gap-1">
 				<button
 					type="button"
+					disabled={mounted === null}
 					onclick={() => void dispatchAction({ kind: 'seek_relative', delta_sec: -10 })}
 					aria-label="Seek back 10 seconds"
 					title="-10s"
-					class="inline-flex h-6 items-center gap-0.5 rounded-[5px] px-1.5 text-[11px] text-[var(--text-secondary)] transition-colors hover:bg-white/[0.1] hover:text-[var(--text-primary)]"
+					class="inline-flex h-6 items-center gap-0.5 rounded-[5px] px-1.5 text-[11px] text-[var(--text-secondary)] transition-colors hover:bg-white/[0.1] hover:text-[var(--text-primary)] disabled:cursor-not-allowed disabled:opacity-40"
 				>
 					<RotateCcw class="h-3 w-3" />
 					<span>10</span>
@@ -278,10 +279,11 @@
 
 				<button
 					type="button"
+					disabled={mounted === null}
 					onclick={() => void dispatchAction({ kind: 'toggle_play' })}
 					aria-label={isPlaying ? 'Pause' : 'Play'}
 					title={isPlaying ? 'Pause' : 'Play'}
-					class="inline-flex h-6 w-6 items-center justify-center rounded-[5px] bg-white/[0.08] text-[var(--text-primary)] transition-colors hover:bg-[var(--accent-primary)]/25 hover:text-[var(--accent-primary)]"
+					class="inline-flex h-6 w-6 items-center justify-center rounded-[5px] bg-white/[0.08] text-[var(--text-primary)] transition-colors hover:bg-[var(--accent-primary)]/25 hover:text-[var(--accent-primary)] disabled:cursor-not-allowed disabled:opacity-40"
 				>
 					{#if isPlaying}
 						<Pause class="h-3.5 w-3.5" />
@@ -292,10 +294,11 @@
 
 				<button
 					type="button"
+					disabled={mounted === null}
 					onclick={() => void dispatchAction({ kind: 'seek_relative', delta_sec: 10 })}
 					aria-label="Seek forward 10 seconds"
 					title="+10s"
-					class="inline-flex h-6 items-center gap-0.5 rounded-[5px] px-1.5 text-[11px] text-[var(--text-secondary)] transition-colors hover:bg-white/[0.1] hover:text-[var(--text-primary)]"
+					class="inline-flex h-6 items-center gap-0.5 rounded-[5px] px-1.5 text-[11px] text-[var(--text-secondary)] transition-colors hover:bg-white/[0.1] hover:text-[var(--text-primary)] disabled:cursor-not-allowed disabled:opacity-40"
 				>
 					<span>10</span>
 					<RotateCw class="h-3 w-3" />

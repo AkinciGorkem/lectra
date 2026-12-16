@@ -7,6 +7,7 @@ import type {
 	CourseCurriculumDto,
 	CourseFilterDto,
 	CourseSummaryDto,
+	DiscordPresenceStatusDto,
 	DownloadRequestDto,
 	DownloaderSettingsDto,
 	DualSubtitlesDto,
@@ -17,6 +18,7 @@ import type {
 	NoteInputDto,
 	ObsidianVaultStatusDto,
 	OcrResultDto,
+	PairingTokenDto,
 	PlaybackTickResult,
 	PlayerAction,
 	PortfolioExportDto,
@@ -32,6 +34,8 @@ import type {
 	TranscodeResultDto,
 	TwoPointAnchorDto,
 	VaultToggleReport,
+	WasmExportResultDto,
+	WasmPluginInfoDto,
 	WhisperModelSize,
 	WhisperProgress
 } from '../types';
@@ -48,6 +52,8 @@ export const PIP_READY_EVENT = 'lectra://pip-ready';
 export const TRAY_TOGGLE_PIP_EVENT = 'lectra://tray-toggle-pip';
 export const TRAY_TOGGLE_DOWNLOADS_EVENT = 'lectra://tray-toggle-downloads';
 export const OBSIDIAN_NOTE_UPDATED_EVENT = 'lectra://obsidian-note-updated';
+export const HANDOFF_COURSE_URL_EVENT = 'lectra://handoff-course-url';
+export const CLIPBOARD_COURSE_URL_EVENT = 'lectra://clipboard-course-url';
 
 export interface OpenLoginWebviewArgs {
 	label: string;
@@ -336,4 +342,26 @@ export function exportPortfolioMarkdown(courseIds: number[]): Promise<PortfolioE
 
 export function recordPomodoroCompleted(courseId: number): Promise<number> {
 	return invoke<number>('record_pomodoro_completed', { courseId });
+}
+
+export function generateLocalPairingToken(): Promise<PairingTokenDto> {
+	return invoke<PairingTokenDto>('generate_local_pairing_token');
+}
+
+export function listWasmPlugins(): Promise<WasmPluginInfoDto[]> {
+	return invoke<WasmPluginInfoDto[]>('list_wasm_plugins');
+}
+
+export function runWasmPluginExport(
+	pluginId: string,
+	courseId: number
+): Promise<WasmExportResultDto> {
+	return invoke<WasmExportResultDto>('run_wasm_plugin_export', {
+		pluginId,
+		courseId
+	});
+}
+
+export function setDiscordPresenceEnabled(enabled: boolean): Promise<DiscordPresenceStatusDto> {
+	return invoke<DiscordPresenceStatusDto>('set_discord_presence_enabled', { enabled });
 }
