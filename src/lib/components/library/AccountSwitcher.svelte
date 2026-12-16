@@ -17,6 +17,7 @@
 	} from 'lucide-svelte';
 	import { accountsStore } from '../../state/accounts.svelte';
 	import type { AccountDto, AccountType } from '../../types';
+	import { focusTrap } from '../common/focusTrap';
 
 	interface AccountSwitcherProps {
 		onOverlayChange?: (open: boolean) => void;
@@ -167,13 +168,6 @@
 		setModalOpen(false);
 	}
 
-	function handleWindowKeydown(event: KeyboardEvent) {
-		if (event.key === 'Escape' && modalOpen) {
-			event.preventDefault();
-			closeModal();
-		}
-	}
-
 	function validateBusinessSubdomain(raw: string): string | null {
 		const candidate = raw.trim().toLowerCase();
 		if (!candidate) {
@@ -247,8 +241,6 @@
 		return `Synced ${date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`;
 	}
 </script>
-
-<svelte:window onkeydown={handleWindowKeydown} />
 
 <section
 	aria-label="Udemy accounts and library sync"
@@ -480,6 +472,7 @@
 		}}
 	>
 		<div
+			use:focusTrap={{ onEscape: closeModal }}
 			role="dialog"
 			aria-modal="true"
 			aria-labelledby="add-account-dialog-title"

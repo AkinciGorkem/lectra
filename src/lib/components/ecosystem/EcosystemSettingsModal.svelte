@@ -26,6 +26,7 @@
 	import { libraryStore } from '../../state/library.svelte';
 	import { overlayStore } from '../../state/overlay.svelte';
 	import { toastStore } from '../../state/toasts.svelte';
+	import { focusTrap } from '../common/focusTrap';
 	import {
 		formatAppError,
 		type DiscordPresenceStatusDto,
@@ -260,12 +261,9 @@
 		}
 	}
 
-	function handleWindowKeydown(event: KeyboardEvent): void {
-		if (event.key === 'Escape' && open) {
-			event.preventDefault();
-			event.stopPropagation();
-			onClose();
-		}
+	function closeModal(): void {
+		overlayStore.closeOverlay(OVERLAY_ID);
+		onClose();
 	}
 
 	$effect(() => {
@@ -304,19 +302,18 @@
 	});
 </script>
 
-<svelte:window onkeydown={handleWindowKeydown} />
-
 {#if open}
 	<div
 		class="ecosystem-modal fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-[2px]"
 		role="presentation"
 		onclick={(event) => {
 			if (event.target === event.currentTarget) {
-				onClose();
+				closeModal();
 			}
 		}}
 	>
 		<div
+			use:focusTrap={{ onEscape: closeModal }}
 			role="dialog"
 			aria-modal="true"
 			aria-labelledby="ecosystem-settings-title"
@@ -339,7 +336,7 @@
 
 				<button
 					type="button"
-					onclick={onClose}
+					onclick={closeModal}
 					aria-label="Close settings modal"
 					class="rounded-[6px] p-1.5 text-[var(--text-secondary)] transition-colors hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]"
 				>

@@ -2,6 +2,7 @@
 	import type { Snippet } from 'svelte';
 	import { isTauri } from '@tauri-apps/api/core';
 	import { resizeChildPlayer } from '../../ipc';
+	import { overlayStore } from '../../state/overlay.svelte';
 	import type { LogicalRect } from '../../types';
 
 	interface StageAnchorProps {
@@ -13,6 +14,10 @@
 
 	let { class: className = '', children }: StageAnchorProps = $props();
 	let anchorEl = $state<HTMLDivElement | null>(null);
+	let lastSent: LogicalRect | null = null;
+	let rafId: number | null = null;
+	let forceNextSync = false;
+	let prevOverlayActive = false;
 
 	function measureRect(element: HTMLElement): LogicalRect {
 		const bounds = element.getBoundingClientRect();
@@ -34,50 +39,71 @@
 		);
 	}
 
+	function scheduleSync(force = false): void {
+		if (!isTauri() || !anchorEl) {
+			return;
+		}
+		if (force) {
+			forceNextSync = true;
+		}
+		if (rafId !== null) {
+			return;
+		}
+		rafId = requestAnimationFrame(() => {
+			rafId = null;
+			if (!anchorEl) {
+				return;
+			}
+			const forceFlush = forceNextSync;
+			forceNextSync = false;
+			const next = measureRect(anchorEl);
+			if (!forceFlush && rectsEqual(lastSent, next)) {
+				return;
+			}
+			lastSent = next;
+			void resizeChildPlayer(next).catch(() => undefined);
+		});
+	}
+
 	$effect(() => {
 		if (!isTauri() || !anchorEl) {
 			return;
 		}
 		const element: HTMLDivElement = anchorEl;
+		lastSent = null;
 
-		let rafId: number | null = null;
-		let lastSent: LogicalRect | null = null;
+		const onViewportChange = () => scheduleSync(false);
+		const unsubscribeBoundsResync = overlayStore.onBoundsResync(() => scheduleSync(true));
 
-		function flushBounds() {
-			rafId = null;
-			const next = measureRect(element);
-			if (rectsEqual(lastSent, next)) {
-				return;
-			}
-			lastSent = next;
-			void resizeChildPlayer(next).catch(() => undefined);
-		}
-
-		function scheduleSync() {
-			if (rafId !== null) {
-				return;
-			}
-			rafId = requestAnimationFrame(flushBounds);
-		}
-
-		const resizeObserver = new ResizeObserver(scheduleSync);
+		const resizeObserver = new ResizeObserver(onViewportChange);
 		resizeObserver.observe(element);
-		window.addEventListener('resize', scheduleSync, { passive: true });
-		window.addEventListener('scroll', scheduleSync, { capture: true, passive: true });
+		window.addEventListener('resize', onViewportChange, { passive: true });
+		window.addEventListener('scroll', onViewportChange, { capture: true, passive: true });
 
-		scheduleSync();
+		scheduleSync(true);
 
 		return () => {
 			if (rafId !== null) {
 				cancelAnimationFrame(rafId);
+				rafId = null;
 			}
+			forceNextSync = false;
+			unsubscribeBoundsResync();
 			resizeObserver.disconnect();
-			window.removeEventListener('resize', scheduleSync);
-			window.removeEventListener('scroll', scheduleSync, { capture: true });
+			window.removeEventListener('resize', onViewportChange);
+			window.removeEventListener('scroll', onViewportChange, { capture: true });
 		};
+	});
+
+	$effect(() => {
+		const active = overlayStore.hasActiveOverlay;
+		if (prevOverlayActive && !active) {
+			scheduleSync(true);
+		}
+		prevOverlayActive = active;
 	});
 </script>
 
-<div id="player-stage-anchor" bind:this={anchorEl} class={className}>
+<div id="player-stage-anchor" bind:this={anchorEl} tabindex="-1" class="focus:outline-none {className}">
 	{@render children?.()}
 </div>

@@ -19,6 +19,7 @@
 	import { formatLectureDuration, libraryStore } from '../../state/library.svelte';
 	import { overlayStore } from '../../state/overlay.svelte';
 	import { playerStore } from '../../state/player.svelte';
+	import { focusTrap } from '../common/focusTrap';
 	import {
 		formatAppError,
 		type LogicalRect,
@@ -88,6 +89,12 @@
 			clearTimeout(debounceTimer);
 			debounceTimer = null;
 		}
+	}
+
+	function closePalette(): void {
+		clearDebounce();
+		overlayStore.closeOverlay(OVERLAY_ID);
+		onClose();
 	}
 
 	function parseSnippetSegments(raw: string): SnippetSegment[] {
@@ -233,7 +240,7 @@
 
 	async function jumpToResult(result: SearchResultDto): Promise<void> {
 		const targetSec = Math.max(0, result.timestamp_ms / 1000);
-		onClose();
+		closePalette();
 
 		if (libraryStore.activeView !== 'workspace') {
 			libraryStore.setView('workspace');
@@ -261,13 +268,6 @@
 
 	function handleWindowKeydown(event: KeyboardEvent): void {
 		if (!open) {
-			return;
-		}
-
-		if (event.key === 'Escape') {
-			event.preventDefault();
-			event.stopPropagation();
-			onClose();
 			return;
 		}
 
@@ -355,11 +355,12 @@
 		role="presentation"
 		onclick={(event) => {
 			if (event.target === event.currentTarget) {
-				onClose();
+				closePalette();
 			}
 		}}
 	>
 		<div
+			use:focusTrap={{ onEscape: closePalette }}
 			role="dialog"
 			aria-modal="true"
 			aria-label="Command palette library search"
@@ -399,7 +400,7 @@
 
 				<button
 					type="button"
-					onclick={onClose}
+					onclick={closePalette}
 					aria-label="Close command palette"
 					class="rounded border border-white/10 bg-white/[0.06] px-1.5 py-0.5 font-sans text-[10px] leading-none text-[var(--text-secondary)] transition-colors hover:bg-white/[0.12] hover:text-[var(--text-primary)]"
 				>

@@ -29,6 +29,7 @@
 		formatByteSize,
 		formatSpeedKbps
 	} from '../../state/downloads.svelte';
+	import { focusTrap } from '../common/focusTrap';
 	import type {
 		DownloadRequestDto,
 		DownloaderSettingsDto,
@@ -145,13 +146,6 @@
 		}
 		const parsed = Number.parseInt(trimmed, 10);
 		return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : null;
-	}
-
-	function handleWindowKeydown(event: KeyboardEvent): void {
-		if (event.key === 'Escape' && downloadsStore.drawerOpen) {
-			event.preventDefault();
-			downloadsStore.closeDrawer();
-		}
 	}
 
 	function canPause(status: QueueStatus): boolean {
@@ -303,8 +297,6 @@
 	}
 </script>
 
-<svelte:window onkeydown={handleWindowKeydown} />
-
 {#if downloadsStore.drawerOpen}
 	<div
 		class="fixed inset-0 z-50 flex justify-end bg-black/55 backdrop-blur-[1px]"
@@ -316,6 +308,7 @@
 		}}
 	>
 		<div
+			use:focusTrap={{ onEscape: () => downloadsStore.closeDrawer() }}
 			role="dialog"
 			aria-modal="true"
 			aria-labelledby="downloads-drawer-title"
