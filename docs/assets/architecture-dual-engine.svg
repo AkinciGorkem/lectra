@@ -1,0 +1,248 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 760" width="1280" height="760" role="img" aria-labelledby="title desc">
+  <title id="title">Lectra Dual-Engine Architecture</title>
+  <desc id="desc">Architecture diagram of Lectra showing the Svelte 5 main UI, Dual-Engine Media Router (Engine A WebView2 and Engine B HTML5 asset protocol), Cloudflare TLS Sync Bridge, SHA-256 verified sidecar workers, and SQLite WAL with Hybrid RRF Search.</desc>
+  <defs>
+    <style>
+      .title { font-family: 'Segoe UI', system-ui, -apple-system, sans-serif; font-size: 20px; font-weight: 700; fill: #f0f6fc; }
+      .subtitle { font-family: 'Segoe UI', system-ui, -apple-system, sans-serif; font-size: 12px; font-weight: 400; fill: #8b949e; }
+      .panel-title { font-family: 'Segoe UI', system-ui, -apple-system, sans-serif; font-size: 14px; font-weight: 700; fill: #f0f6fc; }
+      .panel-sub { font-family: ui-monospace, SFMono-Regular, 'Cascadia Code', Consolas, monospace; font-size: 11px; fill: #8b949e; }
+      .card-title { font-family: 'Segoe UI', system-ui, -apple-system, sans-serif; font-size: 12px; font-weight: 700; fill: #e6edf3; }
+      .card-title-blue { font-family: 'Segoe UI', system-ui, -apple-system, sans-serif; font-size: 12px; font-weight: 700; fill: #58a6ff; }
+      .card-title-green { font-family: 'Segoe UI', system-ui, -apple-system, sans-serif; font-size: 12px; font-weight: 700; fill: #3fb950; }
+      .card-title-amber { font-family: 'Segoe UI', system-ui, -apple-system, sans-serif; font-size: 12px; font-weight: 700; fill: #d29922; }
+      .card-title-red { font-family: 'Segoe UI', system-ui, -apple-system, sans-serif; font-size: 12px; font-weight: 700; fill: #f85149; }
+      .body { font-family: 'Segoe UI', system-ui, -apple-system, sans-serif; font-size: 11px; fill: #c9d1d9; }
+      .mono { font-family: ui-monospace, SFMono-Regular, 'Cascadia Code', Consolas, monospace; font-size: 10.5px; fill: #c9d1d9; }
+      .mono-sm { font-family: ui-monospace, SFMono-Regular, 'Cascadia Code', Consolas, monospace; font-size: 10px; fill: #c9d1d9; }
+      .mono-blue { font-family: ui-monospace, SFMono-Regular, 'Cascadia Code', Consolas, monospace; font-size: 10.5px; fill: #79c0ff; }
+      .mono-green { font-family: ui-monospace, SFMono-Regular, 'Cascadia Code', Consolas, monospace; font-size: 10.5px; fill: #56d364; }
+      .mono-amber { font-family: ui-monospace, SFMono-Regular, 'Cascadia Code', Consolas, monospace; font-size: 10.5px; fill: #e3b341; }
+      .mono-red { font-family: ui-monospace, SFMono-Regular, 'Cascadia Code', Consolas, monospace; font-size: 10.5px; fill: #ff7b72; }
+      .badge { font-family: 'Segoe UI', system-ui, -apple-system, sans-serif; font-size: 10.5px; font-weight: 600; fill: #c9d1d9; }
+      .edge-label { font-family: ui-monospace, SFMono-Regular, 'Cascadia Code', Consolas, monospace; font-size: 10px; fill: #e6edf3; }
+    </style>
+    <marker id="arrow-blue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#58a6ff" />
+    </marker>
+    <marker id="arrow-green" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#3fb950" />
+    </marker>
+    <marker id="arrow-amber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#d29922" />
+    </marker>
+    <marker id="arrow-red" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#f85149" />
+    </marker>
+  </defs>
+
+  <!-- Outer Frame -->
+  <rect x="1" y="1" width="1278" height="758" rx="12" fill="#0d1117" stroke="#30363d" stroke-width="1.5" />
+
+  <!-- Header -->
+  <text x="28" y="38" class="title">Lectra Dual-Engine Architecture</text>
+  <text x="28" y="58" class="subtitle">Tauri v2 desktop workspace: Svelte 5 UI, isolated WebView2 EME/SSO engine, offline archive player, verified sidecars, and hybrid RRF search</text>
+
+  <!-- Legend -->
+  <g transform="translate(838, 22)">
+    <rect x="0" y="0" width="418" height="32" rx="8" fill="#161b22" stroke="#30363d" stroke-width="1" />
+    <circle cx="18" cy="16" r="4.5" fill="#58a6ff" />
+    <text x="28" y="20" class="badge">UI / Router</text>
+    <circle cx="112" cy="16" r="4.5" fill="#3fb950" />
+    <text x="122" y="20" class="badge">Offline / DB</text>
+    <circle cx="212" cy="16" r="4.5" fill="#d29922" />
+    <text x="222" y="20" class="badge">Sync / Sidecars</text>
+    <circle cx="328" cy="16" r="4.5" fill="#f85149" />
+    <text x="338" y="20" class="badge">DRM Block</text>
+  </g>
+
+  <!-- ==================== ROW 1 ==================== -->
+
+  <!-- TOP-LEFT: Svelte 5 Main UI -->
+  <g id="panel-main-ui">
+    <rect x="24" y="80" width="336" height="364" rx="10" fill="#161b22" stroke="#30363d" stroke-width="1.2" />
+    <rect x="24" y="80" width="336" height="4" rx="2" fill="#58a6ff" />
+    <text x="40" y="106" class="panel-title">Svelte 5 Main UI</text>
+    <text x="40" y="124" class="panel-sub">main | capabilities/main-ui.json</text>
+
+    <rect x="40" y="138" width="304" height="50" rx="8" fill="#202020" stroke="#30363d" stroke-width="1" />
+    <text x="52" y="158" class="mono-blue">CurriculumSidebar</text>
+    <text x="52" y="176" class="body">Course tree, section pruning, roadmap order</text>
+
+    <rect x="40" y="198" width="304" height="56" rx="8" fill="#202020" stroke="#58a6ff" stroke-width="1" />
+    <text x="52" y="218" class="mono-blue">#player-stage-anchor</text>
+    <text x="52" y="236" class="body">ResizeObserver syncs Win32 HWND bounds</text>
+
+    <rect x="40" y="264" width="304" height="50" rx="8" fill="#202020" stroke="#30363d" stroke-width="1" />
+    <text x="52" y="284" class="mono-blue">DualSubtitleStrip</text>
+    <text x="52" y="302" class="body">Rendered below video stage (airspace-safe)</text>
+
+    <rect x="40" y="324" width="304" height="50" rx="8" fill="#202020" stroke="#30363d" stroke-width="1" />
+    <text x="52" y="344" class="mono-blue">WorkspacePane</text>
+    <text x="52" y="362" class="body">Timestamped Notes, Frame OCR, Transcript</text>
+
+    <rect x="40" y="384" width="304" height="46" rx="8" fill="#202020" stroke="#30363d" stroke-width="1" />
+    <text x="52" y="403" class="mono-blue">Ctrl+K Command Palette</text>
+    <text x="52" y="420" class="body">overlayStore hides Engine A during overlays</text>
+  </g>
+
+  <!-- TOP-CENTER: Dual-Engine Media Router -->
+  <g id="panel-media-router">
+    <rect x="384" y="80" width="472" height="364" rx="10" fill="#161b22" stroke="#30363d" stroke-width="1.2" />
+    <rect x="384" y="80" width="472" height="4" rx="2" fill="#58a6ff" />
+    <text x="400" y="106" class="panel-title">Dual-Engine Media Router</text>
+    <text x="400" y="124" class="panel-sub">player_bridge::mount_course_lecture</text>
+
+    <!-- Router Decision Bar -->
+    <rect x="400" y="138" width="440" height="40" rx="8" fill="#202020" stroke="#58a6ff" stroke-width="1" />
+    <text x="414" y="155" class="card-title-blue">Engine Selection Gate</text>
+    <text x="414" y="170" class="body">Routes DRM or unarchived lectures to Engine A; local archives to Engine B</text>
+
+    <!-- Branch arrows from gate to Engine A and Engine B -->
+    <path d="M 508 178 L 508 198" fill="none" stroke="#58a6ff" stroke-width="1.5" marker-end="url(#arrow-blue)" />
+    <path d="M 732 178 L 732 198" fill="none" stroke="#3fb950" stroke-width="1.5" marker-end="url(#arrow-green)" />
+
+    <!-- Engine A Card -->
+    <rect x="400" y="202" width="214" height="228" rx="8" fill="#202020" stroke="#58a6ff" stroke-width="1.2" />
+    <rect x="410" y="212" width="194" height="24" rx="5" fill="#13233a" stroke="#58a6ff" stroke-width="0.8" />
+    <text x="420" y="228" class="card-title-blue">Engine A (Live / DRM / SSO)</text>
+
+    <text x="412" y="254" class="mono-sm">Window::add_child("engine-a")</text>
+    <text x="412" y="274" class="body">Evergreen WebView2 child HWND</text>
+    <text x="412" y="294" class="mono-sm">capabilities/udemy-child.json</text>
+    <text x="412" y="314" class="mono-red">Zero FS / shell / sidecar / DB</text>
+    <text x="412" y="334" class="body">Lawful W3C EME (https://)</text>
+    <text x="412" y="354" class="body">Enterprise SSO, Personal Plan,</text>
+    <text x="412" y="370" class="body">and Gale library sessions</text>
+    <text x="412" y="392" class="body">DOM clutter scrubber script</text>
+    <text x="412" y="412" class="body">Media teardown on switch</text>
+
+    <!-- Engine B Card -->
+    <rect x="626" y="202" width="214" height="228" rx="8" fill="#202020" stroke="#3fb950" stroke-width="1.2" />
+    <rect x="636" y="212" width="194" height="24" rx="5" fill="#12281c" stroke="#3fb950" stroke-width="0.8" />
+    <text x="646" y="228" class="card-title-green">Engine B (Offline Archive)</text>
+
+    <text x="638" y="254" class="mono-green">Native HTML5 &lt;video&gt;</text>
+    <text x="638" y="274" class="body">Streamed over Tauri asset://</text>
+    <text x="638" y="294" class="mono-sm">Speed 0.75x-2.5x, A-B loop</text>
+    <text x="638" y="314" class="body">H.264 / HEVC playback toggle</text>
+    <text x="638" y="334" class="body">Local VTT subtitle tracks</text>
+    <text x="638" y="354" class="body">Course Vault (.lectra) ready</text>
+    <text x="638" y="374" class="body">Unloads Engine A on switch</text>
+    <text x="638" y="396" class="body">Non-DRM archives only</text>
+    <text x="638" y="414" class="mono-green">Zero network dependency</text>
+  </g>
+
+  <!-- TOP-RIGHT: Cloudflare TLS Sync Bridge -->
+  <g id="panel-sync-bridge">
+    <rect x="880" y="80" width="376" height="364" rx="10" fill="#161b22" stroke="#30363d" stroke-width="1.2" />
+    <rect x="880" y="80" width="376" height="4" rx="2" fill="#d29922" />
+    <text x="896" y="106" class="panel-title">Cloudflare TLS Sync Bridge</text>
+    <text x="896" y="124" class="panel-sub">api/mod.rs | api/drm.rs</text>
+
+    <rect x="896" y="138" width="344" height="82" rx="8" fill="#202020" stroke="#d29922" stroke-width="1" />
+    <text x="908" y="158" class="card-title-amber">Hidden WebView2 (sync-bridge-*)</text>
+    <text x="908" y="176" class="mono-sm">capabilities/sync-bridge.json</text>
+    <text x="908" y="194" class="body">Executes authenticated fetch() in browser TLS</text>
+    <text x="908" y="210" class="mono-amber">fetch() -&gt; complete_webview_fetch</text>
+
+    <rect x="896" y="230" width="344" height="90" rx="8" fill="#202020" stroke="#30363d" stroke-width="1" />
+    <text x="908" y="250" class="card-title">Portal Subdomain Resolution</text>
+    <text x="908" y="268" class="body">Reads access_token and dj_session_id cookies</text>
+    <text x="908" y="286" class="body">Resolves Personal, Business SSO, Gale portals</text>
+    <text x="908" y="306" class="mono-sm">Excludes: trk, analytics, events, pixel</text>
+
+    <rect x="896" y="330" width="344" height="100" rx="8" fill="#241719" stroke="#f85149" stroke-width="1.2" />
+    <text x="908" y="350" class="card-title-red">DRM Metadata Inspection (api/drm.rs)</text>
+    <text x="908" y="368" class="mono-red">course_is_drmed | media_license_token</text>
+    <text x="908" y="388" class="body">Detects Widevine, PlayReady, FairPlay manifests</text>
+    <text x="908" y="406" class="body">Flags DRM lectures as live-only for Engine A</text>
+    <text x="908" y="422" class="body">Never attempts key extraction or circumvention</text>
+  </g>
+
+  <!-- ==================== ROW 2 ==================== -->
+
+  <!-- BOTTOM-LEFT: SHA-256 Verified Sidecar Workers -->
+  <g id="panel-sidecars">
+    <rect x="24" y="492" width="596" height="244" rx="10" fill="#161b22" stroke="#30363d" stroke-width="1.2" />
+    <rect x="24" y="492" width="596" height="4" rx="2" fill="#d29922" />
+    <text x="40" y="518" class="panel-title">SHA-256 Verified Sidecar Workers</text>
+    <text x="40" y="536" class="panel-sub">sidecars.rs | scripts/ensure-sidecars.ps1</text>
+
+    <rect x="40" y="550" width="276" height="172" rx="8" fill="#202020" stroke="#30363d" stroke-width="1" />
+    <text x="52" y="570" class="card-title-amber">Verified External Binaries</text>
+    <text x="52" y="592" class="mono-amber">yt-dlp</text>
+    <text x="104" y="592" class="body">Non-DRM HLS and progressive pull</text>
+    <text x="52" y="614" class="mono-amber">ffmpeg</text>
+    <text x="104" y="614" class="body">HEVC hardware transcode:</text>
+    <text x="52" y="632" class="mono-sm">hevc_nvenc / hevc_qsv / hevc_amf</text>
+    <text x="52" y="650" class="mono-sm">Software fallback: libx265</text>
+    <text x="52" y="672" class="mono-amber">whisper-cli</text>
+    <text x="132" y="672" class="body">Optional local ASR</text>
+    <text x="52" y="696" class="body">All binaries checked against .sha256 pins</text>
+
+    <rect x="330" y="550" width="274" height="172" rx="8" fill="#202020" stroke="#30363d" stroke-width="1" />
+    <text x="342" y="570" class="card-title">Throttling, Scheduler &amp; DRM Guard</text>
+    <text x="342" y="592" class="body">Token-bucket bandwidth throttle</text>
+    <text x="342" y="612" class="mono-sm">01:00-06:00 night download window</text>
+    <text x="342" y="632" class="body">WinRT metered connection pause guard</text>
+    <text x="342" y="652" class="body">CancellationToken graceful shutdown</text>
+
+    <rect x="342" y="668" width="250" height="42" rx="6" fill="#2c1619" stroke="#f85149" stroke-width="1.1" />
+    <text x="352" y="685" class="card-title-red">Blocks DRM Downloads</text>
+    <text x="352" y="701" class="mono-red">DRM_PROTECTED_LIVE_ONLY</text>
+  </g>
+
+  <!-- BOTTOM-RIGHT: SQLite WAL & Hybrid RRF Search -->
+  <g id="panel-storage-search">
+    <rect x="644" y="492" width="612" height="244" rx="10" fill="#161b22" stroke="#30363d" stroke-width="1.2" />
+    <rect x="644" y="492" width="612" height="4" rx="2" fill="#3fb950" />
+    <text x="660" y="518" class="panel-title">SQLite WAL &amp; Hybrid RRF Search</text>
+    <text x="660" y="536" class="panel-sub">db/ | search_ai/ | notes_obsidian/</text>
+
+    <rect x="660" y="550" width="284" height="172" rx="8" fill="#202020" stroke="#30363d" stroke-width="1" />
+    <text x="672" y="570" class="card-title-green">Local Store (lectra.db)</text>
+    <text x="672" y="592" class="mono-green">PRAGMA journal_mode = WAL</text>
+    <text x="672" y="614" class="mono-sm">FTS5 unicode61 remove_diacritics 2</text>
+    <text x="672" y="636" class="body">Courses, lectures, notes, transcripts</text>
+    <text x="672" y="658" class="mono-sm">Model2Vec (LM2V) static vectors</text>
+    <text x="672" y="678" class="body">Pre-normalized embedding_blob index</text>
+    <text x="672" y="700" class="body">Single local file, zero cloud sync</text>
+
+    <rect x="958" y="550" width="282" height="172" rx="8" fill="#202020" stroke="#30363d" stroke-width="1" />
+    <text x="970" y="570" class="card-title-green">Hybrid RRF &amp; Obsidian Sync</text>
+    <text x="970" y="592" class="mono-green">Reciprocal Rank Fusion (k=60)</text>
+    <text x="970" y="612" class="body">Fuses FTS5 lexical + Model2Vec (&lt;15ms)</text>
+    <text x="970" y="638" class="card-title">Bidirectional Obsidian Vault Sync</text>
+    <text x="970" y="658" class="mono-sm">notify-debouncer-full (350ms)</text>
+    <text x="970" y="678" class="body">SHA-256 content hash loop prevention</text>
+    <text x="970" y="698" class="body">Preserves lecture timestamp links</text>
+  </g>
+
+  <!-- ==================== CONNECTORS ==================== -->
+
+  <!-- Top-Left <-> Top-Center -->
+  <line x1="360" y1="226" x2="381" y2="226" stroke="#58a6ff" stroke-width="2" marker-end="url(#arrow-blue)" />
+  <line x1="384" y1="242" x2="363" y2="242" stroke="#58a6ff" stroke-width="1.5" stroke-dasharray="3,2" marker-end="url(#arrow-blue)" />
+
+  <!-- Top-Right -> Top-Center -->
+  <line x1="880" y1="234" x2="859" y2="234" stroke="#d29922" stroke-width="2" marker-end="url(#arrow-amber)" />
+
+  <!-- Top-Left -> Bottom-Left (vertical in gutter) -->
+  <line x1="190" y1="444" x2="190" y2="489" stroke="#58a6ff" stroke-width="1.8" marker-end="url(#arrow-blue)" />
+  <rect x="114" y="457" width="152" height="20" rx="10" fill="#0d1117" stroke="#30363d" stroke-width="1" />
+  <text x="190" y="471" text-anchor="middle" class="edge-label">Enqueue &amp; throttle</text>
+
+  <!-- Bottom-Left -> Top-Center Engine B (orthogonal via gutter) -->
+  <path d="M 466 492 L 466 468 L 732 468 L 732 447" fill="none" stroke="#3fb950" stroke-width="1.8" marker-end="url(#arrow-green)" />
+  <rect x="514" y="457" width="184" height="20" rx="10" fill="#0d1117" stroke="#3fb950" stroke-width="1" />
+  <text x="606" y="471" text-anchor="middle" class="edge-label">Local archive (asset://)</text>
+
+  <!-- Top-Right -> Bottom-Right (vertical in gutter) -->
+  <line x1="1068" y1="444" x2="1068" y2="489" stroke="#d29922" stroke-width="1.8" marker-end="url(#arrow-amber)" />
+  <rect x="974" y="457" width="188" height="20" rx="10" fill="#0d1117" stroke="#d29922" stroke-width="1" />
+  <text x="1068" y="471" text-anchor="middle" class="edge-label">Sync courses &amp; VTT cues</text>
+
+  <!-- Bottom-Left -> Bottom-Right (horizontal bridge) -->
+  <line x1="620" y1="620" x2="641" y2="620" stroke="#3fb950" stroke-width="2" marker-end="url(#arrow-green)" />
+</svg>

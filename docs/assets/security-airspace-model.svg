@@ -1,0 +1,227 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 760" width="1280" height="760" role="img" aria-labelledby="title desc">
+  <title id="title">Lectra Security Boundary and Win32 Airspace Model</title>
+  <desc id="desc">Security and Win32 airspace diagram of Lectra illustrating the native WebView2 child HWND hide cycle, Tauri v2 capability isolation matrix, Windows Credential Manager and AES-256-GCM Course Vault, and authenticated loopback HTTP and MCP server.</desc>
+  <defs>
+    <style>
+      .title { font-family: 'Segoe UI', system-ui, -apple-system, sans-serif; font-size: 20px; font-weight: 700; fill: #f0f6fc; }
+      .subtitle { font-family: 'Segoe UI', system-ui, -apple-system, sans-serif; font-size: 12px; font-weight: 400; fill: #8b949e; }
+      .panel-title { font-family: 'Segoe UI', system-ui, -apple-system, sans-serif; font-size: 14px; font-weight: 700; fill: #f0f6fc; }
+      .panel-sub { font-family: ui-monospace, SFMono-Regular, 'Cascadia Code', Consolas, monospace; font-size: 11px; fill: #8b949e; }
+      .card-title { font-family: 'Segoe UI', system-ui, -apple-system, sans-serif; font-size: 12px; font-weight: 700; fill: #e6edf3; }
+      .card-title-blue { font-family: 'Segoe UI', system-ui, -apple-system, sans-serif; font-size: 12px; font-weight: 700; fill: #58a6ff; }
+      .card-title-green { font-family: 'Segoe UI', system-ui, -apple-system, sans-serif; font-size: 12px; font-weight: 700; fill: #3fb950; }
+      .card-title-amber { font-family: 'Segoe UI', system-ui, -apple-system, sans-serif; font-size: 12px; font-weight: 700; fill: #d29922; }
+      .card-title-red { font-family: 'Segoe UI', system-ui, -apple-system, sans-serif; font-size: 12px; font-weight: 700; fill: #f85149; }
+      .body { font-family: 'Segoe UI', system-ui, -apple-system, sans-serif; font-size: 11px; fill: #c9d1d9; }
+      .body-sm { font-family: 'Segoe UI', system-ui, -apple-system, sans-serif; font-size: 10px; fill: #c9d1d9; }
+      .mono { font-family: ui-monospace, SFMono-Regular, 'Cascadia Code', Consolas, monospace; font-size: 10.5px; fill: #c9d1d9; }
+      .mono-sm { font-family: ui-monospace, SFMono-Regular, 'Cascadia Code', Consolas, monospace; font-size: 10px; fill: #c9d1d9; }
+      .mono-blue { font-family: ui-monospace, SFMono-Regular, 'Cascadia Code', Consolas, monospace; font-size: 10.5px; fill: #79c0ff; }
+      .mono-green { font-family: ui-monospace, SFMono-Regular, 'Cascadia Code', Consolas, monospace; font-size: 10.5px; fill: #56d364; }
+      .mono-amber { font-family: ui-monospace, SFMono-Regular, 'Cascadia Code', Consolas, monospace; font-size: 10.5px; fill: #e3b341; }
+      .mono-red { font-family: ui-monospace, SFMono-Regular, 'Cascadia Code', Consolas, monospace; font-size: 10.5px; fill: #ff7b72; }
+      .badge { font-family: 'Segoe UI', system-ui, -apple-system, sans-serif; font-size: 10.5px; font-weight: 600; fill: #c9d1d9; }
+      .edge-label { font-family: ui-monospace, SFMono-Regular, 'Cascadia Code', Consolas, monospace; font-size: 10px; fill: #e6edf3; }
+    </style>
+    <marker id="arrow-blue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#58a6ff" />
+    </marker>
+    <marker id="arrow-green" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#3fb950" />
+    </marker>
+    <marker id="arrow-amber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#d29922" />
+    </marker>
+    <marker id="arrow-red" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#f85149" />
+    </marker>
+  </defs>
+
+  <!-- Outer Frame -->
+  <rect x="1" y="1" width="1278" height="758" rx="12" fill="#0d1117" stroke="#30363d" stroke-width="1.5" />
+
+  <!-- Header -->
+  <text x="28" y="38" class="title">Lectra Security Boundary &amp; Win32 Airspace Model</text>
+  <text x="28" y="58" class="subtitle">Native HWND z-order lifecycle, Tauri v2 capability isolation, Credential Manager + Vault crypto, and constant-time loopback auth</text>
+
+  <!-- Legend -->
+  <g transform="translate(838, 22)">
+    <rect x="0" y="0" width="418" height="32" rx="8" fill="#161b22" stroke="#30363d" stroke-width="1" />
+    <circle cx="18" cy="16" r="4.5" fill="#58a6ff" />
+    <text x="28" y="20" class="badge">Win32 / IPC</text>
+    <circle cx="112" cy="16" r="4.5" fill="#3fb950" />
+    <text x="122" y="20" class="badge">Crypto / Vault</text>
+    <circle cx="218" cy="16" r="4.5" fill="#d29922" />
+    <text x="228" y="20" class="badge">Scoped Bridge</text>
+    <circle cx="328" cy="16" r="4.5" fill="#f85149" />
+    <text x="338" y="20" class="badge">Zero-Privilege</text>
+  </g>
+
+  <!-- ==================== ROW 1 ==================== -->
+
+  <!-- TOP-LEFT: Win32 HWND Airspace & Z-Order Hide Cycle -->
+  <g id="panel-airspace">
+    <rect x="24" y="80" width="604" height="364" rx="10" fill="#161b22" stroke="#30363d" stroke-width="1.2" />
+    <rect x="24" y="80" width="604" height="4" rx="2" fill="#58a6ff" />
+    <text x="40" y="106" class="panel-title">Win32 HWND Airspace &amp; Z-Order Hide Cycle</text>
+    <text x="40" y="124" class="panel-sub">player_bridge | overlayStore | pip/mod.rs</text>
+
+    <!-- Card 1: Airspace Mechanics -->
+    <rect x="40" y="138" width="572" height="78" rx="8" fill="#202020" stroke="#30363d" stroke-width="1" />
+    <text x="52" y="158" class="card-title-blue">Native Child WebView2 HWND (engine-a)</text>
+    <text x="52" y="176" class="body">Child HWND paints above the HTML DOM; CSS z-index cannot draw over it.</text>
+    <text x="52" y="196" class="mono-blue">#player-stage-anchor ResizeObserver -&gt; resize_child_player(LogicalRect)</text>
+
+    <!-- Card 2: Reference-Counted Hide Cycle -->
+    <rect x="40" y="226" width="572" height="114" rx="8" fill="#202020" stroke="#58a6ff" stroke-width="1" />
+    <text x="52" y="246" class="card-title">Reference-Counted overlayStore Lifecycle</text>
+
+    <!-- 4-step flow inside Card 2 -->
+    <rect x="52" y="258" width="126" height="68" rx="6" fill="#161b22" stroke="#30363d" stroke-width="1" />
+    <text x="60" y="274" class="card-title-blue">1. Overlay Opens</text>
+    <text x="60" y="290" class="body-sm">Ctrl+K, Downloads,</text>
+    <text x="60" y="303" class="body-sm">Modals, Library,</text>
+    <text x="60" y="316" class="body-sm">or Analytics view</text>
+
+    <line x1="178" y1="292" x2="192" y2="292" stroke="#58a6ff" stroke-width="1.5" marker-end="url(#arrow-blue)" />
+
+    <rect x="195" y="258" width="128" height="68" rx="6" fill="#161b22" stroke="#30363d" stroke-width="1" />
+    <text x="203" y="274" class="card-title-amber">2. Hide IPC</text>
+    <text x="203" y="291" class="mono-sm">set_child_player_</text>
+    <text x="203" y="305" class="mono-sm">visibility(false)</text>
+    <text x="203" y="318" class="body-sm">refCount: 0 -&gt; 1+</text>
+
+    <line x1="323" y1="292" x2="337" y2="292" stroke="#d29922" stroke-width="1.5" marker-end="url(#arrow-amber)" />
+
+    <rect x="340" y="258" width="118" height="68" rx="6" fill="#161b22" stroke="#30363d" stroke-width="1" />
+    <text x="348" y="274" class="card-title">3. HWND Hidden</text>
+    <text x="348" y="291" class="body-sm">DOM overlays stay</text>
+    <text x="348" y="305" class="body-sm">fully clickable</text>
+    <text x="348" y="318" class="body-sm">without clipping</text>
+
+    <line x1="458" y1="292" x2="472" y2="292" stroke="#3fb950" stroke-width="1.5" marker-end="url(#arrow-green)" />
+
+    <rect x="475" y="258" width="125" height="68" rx="6" fill="#161b22" stroke="#3fb950" stroke-width="1" />
+    <text x="483" y="274" class="card-title-green">4. Close All</text>
+    <text x="483" y="291" class="mono-sm">visibility(true)</text>
+    <text x="483" y="305" class="body-sm">+ rAF bounds resync</text>
+    <text x="483" y="318" class="body-sm">when refCount == 0</text>
+
+    <!-- Card 3: Mini PiP Click-Through -->
+    <rect x="40" y="350" width="572" height="80" rx="8" fill="#202020" stroke="#30363d" stroke-width="1" />
+    <text x="52" y="370" class="card-title-blue">Mini PiP Click-Through (/pip/ window)</text>
+    <text x="52" y="389" class="mono-sm">50ms Win32 poll: GetCursorPos + GetWindowRect</text>
+    <text x="52" y="408" class="body">36px DPI-scaled top bar: interactive (opacity 1.0) | video body: click-through (opacity 0.4)</text>
+  </g>
+
+  <!-- TOP-RIGHT: Tauri v2 Capability Isolation Matrix -->
+  <g id="panel-capabilities">
+    <rect x="652" y="80" width="604" height="364" rx="10" fill="#161b22" stroke="#30363d" stroke-width="1.2" />
+    <rect x="652" y="80" width="604" height="4" rx="2" fill="#d29922" />
+    <text x="668" y="106" class="panel-title">Tauri v2 Capability Isolation Matrix</text>
+    <text x="668" y="124" class="panel-sub">src-tauri/capabilities/*.json</text>
+
+    <!-- Tier 1: main-ui.json -->
+    <rect x="668" y="138" width="572" height="90" rx="8" fill="#202020" stroke="#58a6ff" stroke-width="1.2" />
+    <text x="680" y="158" class="card-title-blue">capabilities/main-ui.json</text>
+    <text x="1228" y="158" text-anchor="end" class="mono-blue">windows: ["main", "pip"]</text>
+    <text x="680" y="178" class="body">Scoped permissions: core:window, core:event, store, global-shortcut, updater</text>
+    <text x="680" y="198" class="mono-sm">Trusted local UI invoking 46 typed Rust IPC commands (src-tauri/src/lib.rs)</text>
+    <text x="680" y="216" class="body">Only tier allowed to call auth, vault, sidecar, SQLite, or ecosystem commands</text>
+
+    <!-- Tier 2: sync-bridge.json -->
+    <rect x="668" y="238" width="572" height="86" rx="8" fill="#202020" stroke="#d29922" stroke-width="1.2" />
+    <text x="680" y="258" class="card-title-amber">capabilities/sync-bridge.json</text>
+    <text x="1228" y="258" text-anchor="end" class="mono-amber">windows: ["sync-bridge-*"]</text>
+    <text x="680" y="278" class="mono-sm">local: false | remote: ["https://*.udemy.com/*"] | permissions: []</text>
+    <text x="680" y="298" class="body">Hidden remote webview executes authenticated fetch() and returns payload</text>
+    <text x="680" y="314" class="body">Zero Tauri plugin permissions; destroyed once sync finishes</text>
+
+    <!-- Tier 3: udemy-child.json -->
+    <rect x="668" y="334" width="572" height="96" rx="8" fill="#241719" stroke="#f85149" stroke-width="1.4" />
+    <text x="680" y="354" class="card-title-red">capabilities/udemy-child.json</text>
+    <text x="1228" y="354" text-anchor="end" class="mono-red">webviews: ["engine-a"]</text>
+    <text x="680" y="374" class="mono-sm">local: false | remote: ["https://*.udemy.com/*"] | permissions: []</text>
+    <text x="680" y="394" class="mono-red">ZERO filesystem, shell, sidecar, store, or SQLite access</text>
+    <text x="680" y="414" class="body">Strict remote sandbox for live W3C EME playback and enterprise SSO logins</text>
+  </g>
+
+  <!-- ==================== ROW 2 ==================== -->
+
+  <!-- BOTTOM-LEFT: Secrets & Local Course Vault -->
+  <g id="panel-secrets-vault">
+    <rect x="24" y="492" width="604" height="244" rx="10" fill="#161b22" stroke="#30363d" stroke-width="1.2" />
+    <rect x="24" y="492" width="604" height="4" rx="2" fill="#3fb950" />
+    <text x="40" y="518" class="panel-title">Secrets &amp; Local Course Vault</text>
+    <text x="40" y="536" class="panel-sub">auth/mod.rs | downloader/vault.rs</text>
+
+    <!-- Credential Manager Card -->
+    <rect x="40" y="550" width="278" height="172" rx="8" fill="#202020" stroke="#3fb950" stroke-width="1" />
+    <text x="52" y="570" class="card-title-green">Windows Credential Manager</text>
+    <text x="52" y="592" class="mono-green">keyring service: dev.lectra.app</text>
+    <text x="52" y="614" class="body">Stores session cookies securely:</text>
+    <text x="52" y="632" class="mono-sm">access_token, dj_session_id, client_id</text>
+    <text x="52" y="654" class="body">Stores loopback pairing token secret</text>
+    <text x="52" y="676" class="mono-red">Never written to plaintext SQLite</text>
+    <text x="52" y="698" class="body">Cleared cleanly on account removal</text>
+
+    <!-- Course Vault Card -->
+    <rect x="332" y="550" width="280" height="172" rx="8" fill="#202020" stroke="#3fb950" stroke-width="1" />
+    <text x="344" y="570" class="card-title-green">Optional Course Vault (.lectra)</text>
+    <text x="344" y="592" class="mono-green">Argon2id KDF + AES-256-GCM</text>
+    <text x="344" y="614" class="body">1 MiB chunked authenticated encryption</text>
+    <text x="344" y="634" class="mono-sm">Header: LECTRA_V1 + salt + base_nonce</text>
+    <text x="344" y="654" class="body">Per-chunk AAD binds magic and index</text>
+    <text x="344" y="676" class="body">Protects archived videos at rest</text>
+    <text x="344" y="698" class="body">Stream-decrypted for Engine B playback</text>
+  </g>
+
+  <!-- BOTTOM-RIGHT: Loopback Boundary & Ecosystem Auth -->
+  <g id="panel-loopback">
+    <rect x="652" y="492" width="604" height="244" rx="10" fill="#161b22" stroke="#30363d" stroke-width="1.2" />
+    <rect x="652" y="492" width="604" height="4" rx="2" fill="#58a6ff" />
+    <text x="668" y="518" class="panel-title">Loopback Boundary &amp; Ecosystem Auth</text>
+    <text x="668" y="536" class="panel-sub">ecosystem/server.rs | browser-extension/</text>
+
+    <!-- Axum Loopback Card -->
+    <rect x="668" y="550" width="282" height="172" rx="8" fill="#202020" stroke="#58a6ff" stroke-width="1" />
+    <text x="680" y="570" class="card-title-blue">Axum Server (127.0.0.1:47720)</text>
+    <text x="680" y="592" class="body">Bound strictly to IPv4 loopback only</text>
+    <text x="680" y="614" class="mono-blue">X-Lectra-Pairing-Token (64-char hex)</text>
+    <text x="680" y="634" class="mono-sm">Verified with subtle::ConstantTimeEq</text>
+    <text x="680" y="656" class="mono-red">Missing/invalid -&gt; 401 Unauthorized</text>
+    <text x="680" y="678" class="body">OPTIONS CORS preflight allowed</text>
+    <text x="680" y="698" class="body">Rejects non-Udemy handoff domains</text>
+
+    <!-- Routes & Extensibility Card -->
+    <rect x="964" y="550" width="276" height="172" rx="8" fill="#202020" stroke="#30363d" stroke-width="1" />
+    <text x="976" y="570" class="card-title">Routes &amp; Sandboxed Extensions</text>
+    <text x="976" y="592" class="mono-blue">GET  /api/v1/health</text>
+    <text x="976" y="612" class="mono-blue">POST /api/v1/handoff</text>
+    <text x="1126" y="612" class="body">(MV3 ext)</text>
+    <text x="976" y="632" class="mono-blue">POST /mcp</text>
+    <text x="1048" y="632" class="body">(JSON-RPC 2.0)</text>
+    <text x="976" y="658" class="body">Sandboxed extism WASM export host</text>
+    <text x="976" y="678" class="body">Opt-in Discord Rich Presence IPC</text>
+    <text x="976" y="698" class="body">Disabled by default until paired</text>
+  </g>
+
+  <!-- ==================== CONNECTORS ==================== -->
+
+  <!-- Top-Left <-> Top-Right -->
+  <line x1="628" y1="184" x2="649" y2="184" stroke="#58a6ff" stroke-width="2" marker-end="url(#arrow-blue)" />
+  <line x1="652" y1="382" x2="631" y2="382" stroke="#f85149" stroke-width="1.8" stroke-dasharray="4,2" marker-end="url(#arrow-red)" />
+
+  <!-- Top-Left -> Bottom-Left (gutter) -->
+  <line x1="326" y1="444" x2="326" y2="489" stroke="#3fb950" stroke-width="1.8" marker-end="url(#arrow-green)" />
+  <rect x="194" y="457" width="264" height="20" rx="10" fill="#0d1117" stroke="#3fb950" stroke-width="1" />
+  <text x="326" y="471" text-anchor="middle" class="edge-label">Trusted main-ui IPC -&gt; Keyring / Vault</text>
+
+  <!-- Top-Right -> Bottom-Right (gutter) -->
+  <line x1="954" y1="444" x2="954" y2="489" stroke="#58a6ff" stroke-width="1.8" marker-end="url(#arrow-blue)" />
+  <rect x="838" y="457" width="232" height="20" rx="10" fill="#0d1117" stroke="#58a6ff" stroke-width="1" />
+  <text x="954" y="471" text-anchor="middle" class="edge-label">Pairing token &amp; handoff events</text>
+
+  <!-- Bottom-Left -> Bottom-Right (pairing token from keyring) -->
+  <line x1="628" y1="624" x2="649" y2="624" stroke="#3fb950" stroke-width="2" marker-end="url(#arrow-green)" />
+</svg>
