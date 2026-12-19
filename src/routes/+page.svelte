@@ -348,20 +348,24 @@
 		if (!isTauri() || !accountsReady) {
 			return;
 		}
-		void libraryStore.loadCourses(accountId);
+		untrack(() => {
+			void libraryStore.loadCourses(accountId);
+		});
 	});
 
 	$effect(() => {
 		const isSyncing = accountsStore.syncing;
 		if (prevSyncing && !isSyncing && isTauri()) {
-			void libraryStore.loadCourses(accountsStore.activeAccountId);
-			if (libraryStore.selectedCourseId !== null && libraryStore.selectedAccountId !== null) {
-				void libraryStore.selectCourse(
-					libraryStore.selectedCourseId,
-					libraryStore.selectedAccountId,
-					false
-				);
-			}
+			untrack(() => {
+				void libraryStore.loadCourses(accountsStore.activeAccountId);
+				if (libraryStore.selectedCourseId !== null && libraryStore.selectedAccountId !== null) {
+					void libraryStore.selectCourse(
+						libraryStore.selectedCourseId,
+						libraryStore.selectedAccountId,
+						false
+					);
+				}
+			});
 		}
 		prevSyncing = isSyncing;
 	});

@@ -129,7 +129,7 @@ export class LibraryStore {
 	}
 
 	async loadCourses(accountIdOverride?: string | null): Promise<CourseSummaryDto[]> {
-		if (accountIdOverride !== undefined) {
+		if (accountIdOverride !== undefined && this.filter.account_id !== accountIdOverride) {
 			this.filter = { ...this.filter, account_id: accountIdOverride };
 		}
 		if (!isTauri()) {
