@@ -34,6 +34,7 @@ pub fn init_tracing() {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     init_tracing();
+    windowing::set_process_app_user_model_id();
 
     let app = match tauri::Builder::default()
         .plugin(tauri_plugin_store::Builder::new().build())

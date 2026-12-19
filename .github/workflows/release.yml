@@ -1,0 +1,190 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Optional release tag override (for example, v0.1.0)'
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release-windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Provision SHA-256 verified sidecars
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: pwsh -NoProfile -File scripts/ensure-sidecars.ps1
+
+      - name: Configure release metadata
+        id: release_meta
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tauriConf = Get-Content -LiteralPath 'src-tauri/tauri.conf.json' -Raw | ConvertFrom-Json
+
+          if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME) {
+            $releaseTag = $env:GITHUB_REF_NAME
+          } elseif (-not [string]::IsNullOrWhiteSpace($env:INPUT_TAG)) {
+            $releaseTag = $env:INPUT_TAG.Trim()
+          } else {
+            $releaseTag = "v$($tauriConf.version)"
+          }
+          $releaseVersion = $releaseTag.TrimStart('v')
+
+          $hasSigningKey = -not [string]::IsNullOrWhiteSpace($env:TAURI_SIGNING_PRIVATE_KEY)
+          if ($hasSigningKey) {
+            $overridePath = Join-Path $env:RUNNER_TEMP 'tauri-updater.conf.json'
+            $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+            [System.IO.File]::WriteAllText(
+              $overridePath,
+              '{"bundle":{"createUpdaterArtifacts":true}}' + "`n",
+              $utf8NoBom
+            )
+            $tauriArgs = "--bundles nsis --config `"$overridePath`""
+            $includeUpdater = 'true'
+          } else {
+            $tauriArgs = '--bundles nsis'
+            $includeUpdater = 'false'
+          }
+
+          "release_tag=$releaseTag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "release_version=$releaseVersion" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "tauri_args=$tauriArgs" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "include_updater_json=$includeUpdater" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Build NSIS installer and publish GitHub Release
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        with:
+          tagName: ${{ steps.release_meta.outputs.release_tag }}
+          releaseName: Lectra ${{ steps.release_meta.outputs.release_tag }}
+          releaseBody: 'See the assets below to install Lectra for Windows (per-user NSIS installer).'
+          releaseDraft: ${{ github.event_name == 'workflow_dispatch' }}
+          prerelease: false
+          includeUpdaterJson: ${{ steps.release_meta.outputs.include_updater_json == 'true' }}
+          args: ${{ steps.release_meta.outputs.tauri_args }}
+
+      - name: Generate WinGet manifests
+        env:
+          RELEASE_TAG: ${{ steps.release_meta.outputs.release_tag }}
+          RELEASE_VERSION: ${{ steps.release_meta.outputs.release_version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $installer = Get-ChildItem -Path 'src-tauri/target/release/bundle/nsis' -Filter '*-setup.exe' |
+            Sort-Object LastWriteTimeUtc -Descending |
+            Select-Object -First 1
+          if (-not $installer) {
+            throw 'Built NSIS installer (*-setup.exe) was not found under src-tauri/target/release/bundle/nsis.'
+          }
+
+          $sha256 = (Get-FileHash -LiteralPath $installer.FullName -Algorithm SHA256).Hash.ToUpperInvariant()
+          $releaseDate = (Get-Date).ToUniversalTime().ToString('yyyy-MM-dd')
+          $installerUrl = "https://github.com/AkinciGorkem/lectra/releases/download/$($env:RELEASE_TAG)/$($installer.Name)"
+
+          $manifestDir = Join-Path 'dist/winget/manifests/a/AkinciGorkem/Lectra' $env:RELEASE_VERSION
+          New-Item -ItemType Directory -Path $manifestDir -Force | Out-Null
+          $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+
+          $versionManifest = @"
+          # yaml-language-server: `$schema=https://aka.ms/winget-manifest.version.1.9.0.schema.json
+          PackageIdentifier: AkinciGorkem.Lectra
+          PackageVersion: $($env:RELEASE_VERSION)
+          DefaultLocale: en-US
+          ManifestType: version
+          ManifestVersion: 1.9.0
+          "@
+
+          $installerManifest = @"
+          # yaml-language-server: `$schema=https://aka.ms/winget-manifest.installer.1.9.0.schema.json
+          PackageIdentifier: AkinciGorkem.Lectra
+          PackageVersion: $($env:RELEASE_VERSION)
+          InstallerLocale: en-US
+          InstallerType: nullsoft
+          Scope: user
+          UpgradeBehavior: install
+          ReleaseDate: $releaseDate
+          Installers:
+            - Architecture: x64
+              InstallerUrl: $installerUrl
+              InstallerSha256: $sha256
+          ManifestType: installer
+          ManifestVersion: 1.9.0
+          "@
+
+          $localeManifest = @"
+          # yaml-language-server: `$schema=https://aka.ms/winget-manifest.defaultLocale.1.9.0.schema.json
+          PackageIdentifier: AkinciGorkem.Lectra
+          PackageVersion: $($env:RELEASE_VERSION)
+          PackageLocale: en-US
+          Publisher: AkinciGorkem
+          PublisherUrl: https://github.com/AkinciGorkem
+          PublisherSupportUrl: https://github.com/AkinciGorkem/lectra/issues
+          Author: AkinciGorkem
+          PackageName: Lectra
+          PackageUrl: https://github.com/AkinciGorkem/lectra
+          License: MIT
+          LicenseUrl: https://github.com/AkinciGorkem/lectra/blob/main/LICENSE
+          Copyright: Copyright (c) 2026 AkinciGorkem
+          ShortDescription: Local-first desktop code-along learning workspace compatible with Udemy.
+          Description: Lectra is a local-first, open-source desktop code-along learning workspace compatible with Udemy, featuring dual-engine playback, offline archiving, transcript-anchored notes, and local semantic search.
+          Tags:
+            - education
+            - learning
+            - notes
+            - offline
+            - udemy
+            - video-player
+          ManifestType: defaultLocale
+          ManifestVersion: 1.9.0
+          "@
+
+          [System.IO.File]::WriteAllText((Join-Path $manifestDir 'AkinciGorkem.Lectra.yaml'), "$versionManifest`n", $utf8NoBom)
+          [System.IO.File]::WriteAllText((Join-Path $manifestDir 'AkinciGorkem.Lectra.installer.yaml'), "$installerManifest`n", $utf8NoBom)
+          [System.IO.File]::WriteAllText((Join-Path $manifestDir 'AkinciGorkem.Lectra.locale.en-US.yaml'), "$localeManifest`n", $utf8NoBom)
+          Write-Host "Generated WinGet manifests for AkinciGorkem.Lectra $($env:RELEASE_VERSION) (SHA-256: $sha256)"
+
+      - name: Upload WinGet manifests
+        uses: actions/upload-artifact@v4
+        with:
+          name: winget-manifests-${{ steps.release_meta.outputs.release_version }}
+          path: dist/winget
+          if-no-files-found: error

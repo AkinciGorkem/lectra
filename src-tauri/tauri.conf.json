@@ -35,12 +35,38 @@
     "active": true,
     "targets": ["nsis"],
     "publisher": "AkinciGorkem",
+    "category": "Education",
+    "shortDescription": "Local-first desktop code-along learning workspace compatible with Udemy.",
+    "longDescription": "Lectra is a local-first, open-source desktop code-along learning workspace compatible with Udemy, featuring dual-engine playback, offline archiving, transcript-anchored notes, and local semantic search.",
+    "copyright": "Copyright (c) 2026 AkinciGorkem",
+    "license": "MIT",
+    "licenseFile": "../LICENSE",
+    "createUpdaterArtifacts": false,
     "externalBin": ["binaries/yt-dlp", "binaries/ffmpeg"],
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
       "icons/128x128@2x.png",
       "icons/icon.ico"
-    ]
+    ],
+    "windows": {
+      "webviewInstallMode": {
+        "type": "downloadBootstrapper"
+      },
+      "nsis": {
+        "installMode": "currentUser",
+        "languages": ["English"],
+        "displayLanguageSelector": false,
+        "installerIcon": "icons/icon.ico"
+      }
+    }
+  },
+  "plugins": {
+    "updater": {
+      "endpoints": [
+        "https://github.com/AkinciGorkem/lectra/releases/latest/download/latest.json"
+      ],
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IENFRUYyRkNDQUIzOERDNjgKUldSbzNEaXJ6Qy92em1va3d6bkxFQ1JXc0tNZzJZK3ZIdVo3MkxJS0NFdHJDanQ5UEJxTEVwMEcK"
+    }
   }
 }

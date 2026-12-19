@@ -10,6 +10,7 @@ use tauri_plugin_store::StoreExt;
 use crate::error::{AppError, AppResult};
 use crate::state::AppState;
 
+pub const APP_USER_MODEL_ID: &str = "dev.lectra.app";
 pub const FALLBACK_SURFACE_HEX: &str = "#292929";
 pub const WEBVIEW_READY_EVENT: &str = "lectra://webview-ready";
 pub const TRAY_TOGGLE_PIP_EVENT: &str = "lectra://tray-toggle-pip";
@@ -223,6 +224,33 @@ pub fn register_deferred_tray_hide(app: &tauri::AppHandle, start_minimized: bool
     });
 }
 
+pub fn set_process_app_user_model_id() {
+    #[cfg(target_os = "windows")]
+    {
+        use windows::core::HSTRING;
+        use windows::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID;
+
+        let aumid = HSTRING::from(APP_USER_MODEL_ID);
+        // SAFETY: `HSTRING` guarantees a valid null-terminated UTF-16 buffer for the duration of
+        // the Win32 call and is neither mutated nor retained by the OS after return.
+        match unsafe { SetCurrentProcessExplicitAppUserModelID(&aumid) } {
+            Ok(()) => {
+                tracing::debug!(
+                    aumid = APP_USER_MODEL_ID,
+                    "registered explicit Windows AppUserModelID"
+                );
+            }
+            Err(err) => {
+                tracing::warn!(
+                    aumid = APP_USER_MODEL_ID,
+                    error = %err,
+                    "failed to register explicit Windows AppUserModelID"
+                );
+            }
+        }
+    }
+}
+
 pub fn apply_window_backdrop(window: &tauri::WebviewWindow) -> BackdropStatus {
     #[cfg(target_os = "windows")]
     {
@@ -296,5 +324,11 @@ mod tests {
     #[test]
     fn startup_prefs_default_to_visible_window() {
         assert!(!StartupPrefs::default().start_minimized_to_tray);
+    }
+
+    #[test]
+    fn app_user_model_id_matches_bundle_identifier() {
+        assert_eq!(APP_USER_MODEL_ID, "dev.lectra.app");
+        set_process_app_user_model_id();
     }
 }
