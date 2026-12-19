@@ -3,7 +3,7 @@ name: Release
 on:
   push:
     tags:
-      - 'v*'
+      - 'v*.*.*'
   workflow_dispatch:
     inputs:
       tag:
@@ -49,6 +49,12 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: pwsh -NoProfile -File scripts/ensure-sidecars.ps1
 
+      - name: Run frontend type and Svelte checks
+        run: pnpm check
+
+      - name: Run Rust unit and integration tests
+        run: cargo test --manifest-path src-tauri/Cargo.toml
+
       - name: Configure release metadata
         id: release_meta
         env:
@@ -89,6 +95,7 @@ jobs:
           "include_updater_json=$includeUpdater" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
 
       - name: Build NSIS installer and publish GitHub Release
+        id: tauri_build
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -102,6 +109,90 @@ jobs:
           prerelease: false
           includeUpdaterJson: ${{ steps.release_meta.outputs.include_updater_json == 'true' }}
           args: ${{ steps.release_meta.outputs.tauri_args }}
+
+      - name: Package browser extension and generate SHA256SUMS.txt
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Path 'dist/release' -Force | Out-Null
+
+          $extensionZip = 'dist/release/lectra-browser-extension-mv3.zip'
+          Compress-Archive -Path 'browser-extension/*' -DestinationPath $extensionZip -Force
+
+          $nsisDir = 'src-tauri/target/release/bundle/nsis'
+          $installer = Get-ChildItem -Path $nsisDir -Filter '*-setup.exe' |
+            Sort-Object LastWriteTimeUtc -Descending |
+            Select-Object -First 1
+          if (-not $installer) {
+            throw "Built NSIS installer (*-setup.exe) was not found under $nsisDir."
+          }
+
+          $filesToHash = [System.Collections.Generic.List[System.IO.FileInfo]]::new()
+          $filesToHash.Add($installer)
+
+          $sigFiles = Get-ChildItem -Path $nsisDir -Filter '*-setup.exe.sig' -ErrorAction SilentlyContinue |
+            Sort-Object Name
+          foreach ($sigFile in $sigFiles) {
+            $filesToHash.Add($sigFile)
+          }
+
+          $filesToHash.Add((Get-Item -LiteralPath $extensionZip))
+
+          $checksumLines = foreach ($file in $filesToHash) {
+            $hash = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $($file.Name)"
+          }
+
+          $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+          $checksumContent = ($checksumLines -join "`n") + "`n"
+          [System.IO.File]::WriteAllText('dist/release/SHA256SUMS.txt', $checksumContent, $utf8NoBom)
+          Write-Host 'Generated dist/release/SHA256SUMS.txt:'
+          Write-Host $checksumContent
+
+      - name: Upload browser extension and SHA256SUMS.txt to GitHub Release
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          RELEASE_ID: ${{ steps.tauri_build.outputs.releaseId }}
+          RELEASE_UPLOAD_URL: ${{ steps.tauri_build.outputs.releaseUploadUrl }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ([string]::IsNullOrWhiteSpace($env:RELEASE_ID) -or [string]::IsNullOrWhiteSpace($env:RELEASE_UPLOAD_URL)) {
+            throw 'Missing tauri_build releaseId or releaseUploadUrl output.'
+          }
+
+          $uploadBaseUrl = $env:RELEASE_UPLOAD_URL -replace '\{\?.*\}$', ''
+          $apiHeaders = @{
+            'Authorization'        = "Bearer $($env:GITHUB_TOKEN)"
+            'Accept'               = 'application/vnd.github+json'
+            'X-GitHub-Api-Version' = '2022-11-28'
+            'User-Agent'           = 'Lectra-Release-Workflow'
+          }
+
+          $assetsEndpoint = "https://api.github.com/repos/$($env:GITHUB_REPOSITORY)/releases/$($env:RELEASE_ID)/assets?per_page=100"
+          $existingAssets = Invoke-RestMethod -Method Get -Uri $assetsEndpoint -Headers $apiHeaders
+
+          $assetsToUpload = @(
+            @{ Path = 'dist/release/lectra-browser-extension-mv3.zip'; ContentType = 'application/zip' },
+            @{ Path = 'dist/release/SHA256SUMS.txt'; ContentType = 'text/plain; charset=utf-8' }
+          )
+
+          foreach ($asset in $assetsToUpload) {
+            $fileInfo = Get-Item -LiteralPath $asset.Path
+            $fileName = $fileInfo.Name
+
+            foreach ($existing in @($existingAssets)) {
+              if ($null -ne $existing -and $existing.name -eq $fileName) {
+                $deleteUri = "https://api.github.com/repos/$($env:GITHUB_REPOSITORY)/releases/assets/$($existing.id)"
+                Write-Host "Deleting existing release asset '$fileName' (id: $($existing.id)) before re-upload."
+                Invoke-RestMethod -Method Delete -Uri $deleteUri -Headers $apiHeaders | Out-Null
+              }
+            }
+
+            $encodedName = [System.Uri]::EscapeDataString($fileName)
+            $uploadUri = "${uploadBaseUrl}?name=${encodedName}"
+            Write-Host "Uploading '$fileName' to release $($env:RELEASE_ID)."
+            Invoke-RestMethod -Method Post -Uri $uploadUri -Headers $apiHeaders -InFile $fileInfo.FullName -ContentType $asset.ContentType | Out-Null
+          }
 
       - name: Generate WinGet manifests
         env:

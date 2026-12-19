@@ -1,0 +1,44 @@
+name: Feature request
+description: Propose a new capability or workflow improvement for Lectra.
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem-statement
+    attributes:
+      label: Problem statement
+      description: Describe the workflow gap or friction you encounter while studying in Lectra.
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposed-behavior
+    attributes:
+      label: Proposed behavior
+      description: Describe the concrete UX, IPC, or CLI behavior you want added.
+    validations:
+      required: true
+
+  - type: dropdown
+    id: subsystem
+    attributes:
+      label: Subsystem
+      description: Select the primary area of the codebase this request affects.
+      options:
+        - "Player and Win32 Airspace"
+        - "Accounts and Sync Bridge"
+        - "Downloader, Vault, and HEVC"
+        - "Subtitles, Notes, Obsidian, and OCR"
+        - "Library, Search, and Analytics"
+        - "Browser Extension and MCP"
+        - "Build and Release"
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: boundary-check
+    attributes:
+      label: DRM and trademark boundary
+      description: Lectra enforces strict lawful W3C EME compliance and maintains independent branding.
+      options:
+        - label: I confirm this request does not bypass W3C EME DRM, extract license keys, download DRM-protected streams, or infringe third-party trademarks.
+          required: true

@@ -1,0 +1,81 @@
+name: Bug report
+description: Report a reproducible defect in Lectra.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Report defects affecting Lectra on Windows 11. For security vulnerabilities, use the private GitHub Security Advisory link instead of opening a public issue.
+
+  - type: input
+    id: windows-build
+    attributes:
+      label: Windows 11 build
+      description: Run `winver` or `[System.Environment]::OSVersion.Version` to find your build number.
+      placeholder: "26100.3476"
+    validations:
+      required: true
+
+  - type: input
+    id: webview2-version
+    attributes:
+      label: WebView2 Evergreen Runtime version
+      description: Found in Windows Settings under Installed apps (Microsoft Edge WebView2 Runtime).
+      placeholder: "134.0.3124.72"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: playback-engine
+    attributes:
+      label: Playback engine mode
+      description: Select the engine active when the issue occurred.
+      options:
+        - "Engine A (Live WebView2 EME/SSO)"
+        - "Engine B (Offline asset://)"
+        - "Both or not applicable"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: account-type
+    attributes:
+      label: Account type
+      description: Select the Udemy account type connected to Lectra.
+      options:
+        - "Personal"
+        - "Personal Plan"
+        - "Business SSO"
+        - "Gale Library"
+        - "Not signed in"
+    validations:
+      required: true
+
+  - type: textarea
+    id: reproduction-steps
+    attributes:
+      label: Reproduction steps
+      description: Provide minimal numbered steps to trigger the bug.
+      placeholder: |
+        1. Open a course lecture in Engine A.
+        2. Press Ctrl+K to open the command palette.
+        3. Observe the video region.
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected-vs-actual
+    attributes:
+      label: Expected vs actual behavior
+      description: State what should have happened and what happened instead.
+    validations:
+      required: true
+
+  - type: textarea
+    id: tracing-logs
+    attributes:
+      label: Tracing log excerpt
+      description: Run Lectra with `RUST_LOG=lectra=debug,lectra_lib=debug` and paste relevant log lines. Redact any personal emails, tokens, or portal subdomains before submitting.
+      render: text
+    validations:
+      required: false
