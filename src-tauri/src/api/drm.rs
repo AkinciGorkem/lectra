@@ -29,9 +29,14 @@ fn contains_drm_keyword(value: &str) -> bool {
 }
 
 fn has_course_drm_flag(obj: &Value) -> bool {
-    COURSE_DRM_FLAGS
-        .iter()
-        .any(|key| obj.get(*key).and_then(Value::as_bool) == Some(true))
+    COURSE_DRM_FLAGS.iter().any(|key| match obj.get(*key) {
+        Some(Value::Bool(value)) => *value,
+        Some(Value::Number(value)) => value.as_f64() == Some(1.0),
+        Some(Value::String(value)) => {
+            value.trim() == "1" || value.trim().eq_ignore_ascii_case("true")
+        }
+        _ => false,
+    })
 }
 
 fn source_entry_indicates_drm(entry: &Value, asset: &Value) -> bool {
@@ -43,7 +48,8 @@ fn source_entry_indicates_drm(entry: &Value, asset: &Value) -> bool {
                 .and_then(Value::as_str)
                 .is_some_and(contains_drm_keyword)
         });
-    if keyword_hit {
+    if keyword_hit || has_course_drm_flag(entry) || has_non_empty_str(entry, "media_license_token")
+    {
         return true;
     }
 
@@ -56,8 +62,7 @@ fn source_entry_indicates_drm(entry: &Value, asset: &Value) -> bool {
         return false;
     }
 
-    has_non_empty_str(entry, "media_license_token")
-        || has_non_empty_field(entry, "drm_key_system")
+    has_non_empty_field(entry, "drm_key_system")
         || has_non_empty_field(asset, "drm_key_system")
         || ["file", "src"].iter().any(|key| {
             entry.get(*key).and_then(Value::as_str).is_some_and(|url| {
@@ -129,33 +134,40 @@ fn parse_resolution_height(label: &str) -> u32 {
 
 /// Detects course-level DRM metadata flags so Lectra routes playback to Engine A (live EME).
 pub fn detect_course_drm(course_obj: &Value) -> bool {
-    has_course_drm_flag(course_obj)
+    detect_lecture_drm(course_obj, false)
         || course_obj
             .get("course")
-            .filter(|v| v.is_object())
-            .is_some_and(has_course_drm_flag)
+            .is_some_and(|course| detect_lecture_drm(course, false))
+}
+
+pub(super) fn course_explicitly_clear(item: &Value) -> bool {
+    [Some(item), item.get("course")]
+        .into_iter()
+        .flatten()
+        .any(|course| {
+            COURSE_DRM_FLAGS.iter().any(|key| match course.get(*key) {
+                Some(Value::Bool(value)) => !value,
+                Some(Value::Number(value)) => value.as_f64() == Some(0.0),
+                Some(Value::String(value)) => {
+                    value.trim() == "0" || value.trim().eq_ignore_ascii_case("false")
+                }
+                _ => false,
+            })
+        })
 }
 
 /// Detects lecture-level DRM metadata from course flags, license tokens, and source descriptors.
 pub fn detect_lecture_drm(lecture_obj: &Value, course_is_drm_flagged: bool) -> bool {
-    if course_is_drm_flagged
-        || lecture_obj.get("is_drmed").and_then(Value::as_bool) == Some(true)
-        || has_non_empty_str(lecture_obj, "media_license_token")
-    {
-        return true;
-    }
+    course_is_drm_flagged
+        || media_indicates_drm(lecture_obj)
+        || lecture_obj.get("asset").is_some_and(media_indicates_drm)
+}
 
-    let Some(asset) = lecture_obj.get("asset").filter(|v| v.is_object()) else {
-        return false;
-    };
-
-    if asset.get("is_drmed").and_then(Value::as_bool) == Some(true)
+fn media_indicates_drm(asset: &Value) -> bool {
+    has_course_drm_flag(asset)
         || has_non_empty_str(asset, "media_license_token")
-    {
-        return true;
-    }
-
-    iter_asset_sources(asset).any(|entry| source_entry_indicates_drm(entry, asset))
+        || has_non_empty_field(asset, "drm_key_system")
+        || iter_asset_sources(asset).any(|entry| source_entry_indicates_drm(entry, asset))
 }
 
 /// Extracts the highest-resolution progressive or HLS stream URL for non-DRM lectures.
@@ -167,7 +179,10 @@ pub fn extract_non_drm_stream_url(lecture_obj: &Value, is_drm_protected: bool) -
         return None;
     }
 
-    let asset = lecture_obj.get("asset").filter(|v| v.is_object())?;
+    let asset = lecture_obj
+        .get("asset")
+        .filter(|v| v.is_object())
+        .unwrap_or(lecture_obj);
     let mut best: Option<((bool, u32, StreamKind), &str)> = None;
 
     for entry in iter_asset_sources(asset) {

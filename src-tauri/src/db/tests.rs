@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use rusqlite::{params, Connection, ErrorCode};
 use uuid::Uuid;
 
-use super::{sanitize_fts5_query, Database};
+use super::{sanitize_fts5_query, Database, MIGRATIONS};
 
 struct TempDbDir(PathBuf);
 
@@ -92,27 +92,34 @@ fn table_count(conn: &Connection, table: &str) -> i64 {
     .unwrap()
 }
 
+fn applied_migrations(conn: &Connection) -> rusqlite::Result<Vec<(i64, i64)>> {
+    let mut stmt =
+        conn.prepare("SELECT version, applied_at FROM schema_migrations ORDER BY version")?;
+    let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    let applied = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+    assert!(applied
+        .iter()
+        .map(|&(version, _)| version)
+        .eq(MIGRATIONS.iter().map(|migration| migration.version)));
+    Ok(applied)
+}
+
 #[test]
 fn file_backed_open_enables_wal_and_foreign_keys_and_reopens_idempotently() {
     let temp_dir = TempDbDir::new();
     let db_path = temp_dir.db_path();
 
     let db = Database::open(&db_path).unwrap();
-    let applied_at = db
+    let migrations = db
         .with_conn(|conn| {
             let journal_mode: String =
                 conn.query_row("PRAGMA journal_mode", [], |row| row.get(0))?;
             assert_eq!(journal_mode.to_ascii_lowercase(), "wal");
             let foreign_keys: i64 = conn.query_row("PRAGMA foreign_keys", [], |row| row.get(0))?;
             assert_eq!(foreign_keys, 1);
-            assert_eq!(table_count(conn, "schema_migrations"), 1);
-            let applied_at: i64 = conn.query_row(
-                "SELECT applied_at FROM schema_migrations WHERE version = 1",
-                [],
-                |row| row.get(0),
-            )?;
+            let migrations = applied_migrations(conn)?;
             insert_account(conn, "acc-persist", "personal")?;
-            Ok(applied_at)
+            Ok(migrations)
         })
         .unwrap();
 
@@ -126,13 +133,7 @@ fn file_backed_open_enables_wal_and_foreign_keys_and_reopens_idempotently() {
             assert_eq!(journal_mode.to_ascii_lowercase(), "wal");
             let foreign_keys: i64 = conn.query_row("PRAGMA foreign_keys", [], |row| row.get(0))?;
             assert_eq!(foreign_keys, 1);
-            assert_eq!(table_count(conn, "schema_migrations"), 1);
-            let reopened_applied_at: i64 = conn.query_row(
-                "SELECT applied_at FROM schema_migrations WHERE version = 1",
-                [],
-                |row| row.get(0),
-            )?;
-            assert_eq!(reopened_applied_at, applied_at);
+            assert_eq!(applied_migrations(conn)?, migrations);
             let label: String = conn.query_row(
                 "SELECT label FROM accounts WHERE id = 'acc-persist'",
                 [],
@@ -147,6 +148,153 @@ fn file_backed_open_enables_wal_and_foreign_keys_and_reopens_idempotently() {
     let dir_path = temp_dir.0.clone();
     drop(temp_dir);
     assert!(!dir_path.exists());
+}
+
+#[test]
+fn upgrading_v1_preserves_local_identities_and_dependents_on_reopen() {
+    let temp_dir = TempDbDir::new();
+    let db_path = temp_dir.db_path();
+    std::fs::create_dir_all(&temp_dir.0).unwrap();
+
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+        conn.execute_batch(MIGRATIONS[0].sql).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL);
+             INSERT INTO schema_migrations VALUES (1, 1700000000);",
+        )
+        .unwrap();
+
+        insert_account(&conn, "acc-v1", "personal").unwrap();
+        insert_account(&conn, "acc-other", "business").unwrap();
+        insert_course(&conn, 42, "acc-v1").unwrap();
+        insert_course(&conn, 42, "acc-other").unwrap();
+        conn.execute_batch(
+            "INSERT INTO sections (id, course_id, account_id, object_index, title, is_pruned)
+             VALUES (-95, 42, 'acc-v1', 0, 'General', 0),
+                    (-20, 42, 'acc-v1', 0, 'General', 1),
+                    (-4, 42, 'acc-v1', 1, 'Other', 0),
+                    (10, 42, 'acc-v1', 2, 'Chapter', 0),
+                    (-55, 42, 'acc-other', 0, 'General', 0);
+
+             INSERT INTO lectures (
+                 id, section_id, course_id, account_id, object_index, title, asset_type,
+                 last_position_sec, offline_status, local_video_path
+             ) VALUES (30, -95, 42, 'acc-v1', 1, 'Saved video', 'Video', 39, 'complete', '30.mp4'),
+                      (31, -20, 42, 'acc-v1', 1, 'Article', 'Article', 0, 'none', NULL),
+                      (32, 10, 42, 'acc-v1', 1, 'Quiz', 'Quiz', 0, 'none', NULL),
+                      (33, 10, 42, 'acc-v1', 2, 'Exercise', 'CodingExercise', 0, 'none', NULL);
+
+             INSERT INTO notes (id, course_id, lecture_id, position_sec, markdown_body, updated_at)
+             VALUES ('note-30', 42, 30, 39, 'Saved note', 1700000000);
+
+             INSERT INTO download_queue (id, lecture_id, status, bytes_downloaded)
+             VALUES (81, 30, 'paused', 8192);",
+        )
+        .unwrap();
+    }
+
+    for _ in 0..2 {
+        let db = Database::open(&db_path).unwrap();
+        db.with_conn(|conn| {
+            assert_eq!(applied_migrations(conn)?[0], (1, 1_700_000_000));
+
+            let mut sections =
+                conn.prepare("SELECT id, remote_id, is_listed FROM sections ORDER BY id")?;
+            let sections = sections
+                .query_map([], |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, bool>(2)?,
+                    ))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            assert_eq!(
+                sections,
+                [
+                    (-95, -95, true),
+                    (-55, 0, true),
+                    (-20, 0, true),
+                    (-4, -4, true),
+                    (10, 10, true),
+                ]
+            );
+
+            let mut lectures = conn.prepare(
+                "SELECT id, section_id, remote_id, remote_class, is_listed FROM lectures ORDER BY id",
+            )?;
+            let lectures = lectures
+                .query_map([], |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, i64>(2)?,
+                        row.get::<_, Option<String>>(3)?,
+                        row.get::<_, bool>(4)?,
+                    ))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            assert_eq!(
+                lectures,
+                [
+                    (30, -95, 30, Some("lecture".into()), true),
+                    (31, -20, 31, Some("lecture".into()), true),
+                    (32, 10, 32, Some("quiz".into()), true),
+                    (33, 10, 33, None, true),
+                ]
+            );
+
+            let saved: (String, i64, String, i64, String, i64, String) = conn.query_row(
+                "SELECT n.markdown_body, n.position_sec, q.status, q.bytes_downloaded,
+                        l.local_video_path, l.last_position_sec, l.offline_status
+                 FROM notes n
+                 JOIN lectures l ON l.id = n.lecture_id
+                 JOIN download_queue q ON q.lecture_id = l.id
+                 WHERE n.id = 'note-30' AND q.id = 81 AND l.id = 30",
+                [],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                        row.get(6)?,
+                    ))
+                },
+            )?;
+            assert_eq!(
+                saved,
+                (
+                    "Saved note".into(),
+                    39,
+                    "paused".into(),
+                    8192,
+                    "30.mp4".into(),
+                    39,
+                    "complete".into(),
+                )
+            );
+            assert!(!conn.prepare("PRAGMA foreign_key_check")?.exists([])?);
+            assert_constraint_violation(conn.execute(
+                "INSERT INTO sections (id, course_id, account_id, object_index, title, remote_id)
+                 VALUES (11, 42, 'acc-v1', 0, 'Duplicate General', 0)",
+                [],
+            ));
+            assert_constraint_violation(conn.execute(
+                "INSERT INTO lectures (
+                     id, section_id, course_id, account_id, object_index, title,
+                     asset_type, remote_id, remote_class
+                 ) VALUES (34, -20, 42, 'acc-v1', 1, 'Duplicate lecture', 'Video', 30, 'lecture')",
+                [],
+            ));
+            Ok(())
+        })
+        .unwrap();
+    }
 }
 
 #[test]

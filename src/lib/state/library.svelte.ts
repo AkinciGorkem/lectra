@@ -12,7 +12,7 @@ import {
 	type CourseFilterDto,
 	type CourseSummaryDto
 } from '../types';
-import { overlayStore } from './overlay.svelte';
+import { overlayStore, type OverlayStore } from './overlay.svelte';
 
 export type AppView = 'workspace' | 'library' | 'analytics';
 
@@ -99,6 +99,8 @@ export class LibraryStore {
 	private coursesRequestId = 0;
 	private curriculumRequestId = 0;
 
+	constructor(private readonly overlays: OverlayStore = overlayStore) {}
+
 	dismissError(): void {
 		this.errorMessage = null;
 	}
@@ -109,9 +111,9 @@ export class LibraryStore {
 		}
 		this.activeView = view;
 		if (view === 'workspace') {
-			overlayStore.closeOverlay(NON_WORKSPACE_OVERLAY_ID);
+			this.overlays.closeOverlay(NON_WORKSPACE_OVERLAY_ID);
 		} else {
-			overlayStore.openOverlay(NON_WORKSPACE_OVERLAY_ID);
+			this.overlays.openOverlay(NON_WORKSPACE_OVERLAY_ID);
 		}
 	}
 
@@ -123,16 +125,54 @@ export class LibraryStore {
 		this.sidebarOpen = open;
 	}
 
-	setFilter(patch: Partial<CourseFilterDto>): void {
+	activateAccount(id: string | null): void {
+		if (this.filter.account_id === id) return;
+
+		this.coursesRequestId += 1;
+		this.curriculumRequestId += 1;
+		this.loadingCourses = false;
+		this.loadingCurriculum = false;
+		this.errorMessage = null;
+		this.selectedCourseId = null;
+		this.selectedAccountId = null;
+		this.courses = [];
+		this.curriculum = null;
+		this.filter = {
+			account_id: id,
+			search: '',
+			drm_only: false,
+			offline_only: false,
+			min_rating: null,
+			sort_by: this.filter.sort_by
+		};
+		if (id !== null) void this.loadCourses();
+	}
+
+	setFilter(patch: Partial<Omit<CourseFilterDto, 'account_id'>>): void {
 		this.filter = { ...this.filter, ...patch };
 		void this.loadCourses();
 	}
 
-	async loadCourses(accountIdOverride?: string | null): Promise<CourseSummaryDto[]> {
-		if (accountIdOverride !== undefined && this.filter.account_id !== accountIdOverride) {
-			this.filter = { ...this.filter, account_id: accountIdOverride };
+	async refreshAfterSync(accountId: string): Promise<void> {
+		const filter = this.filter;
+		if (filter.account_id !== accountId) return;
+		const courseId = this.selectedCourseId;
+		const selectionRequest = this.curriculumRequestId;
+		await this.loadCourses();
+		if (
+			this.filter === filter &&
+			this.curriculumRequestId === selectionRequest &&
+			courseId !== null &&
+			this.selectedCourseId === courseId &&
+			this.selectedAccountId === accountId
+		) {
+			await this.selectCourse(courseId, accountId, false);
 		}
-		if (!isTauri()) {
+	}
+
+	async loadCourses(): Promise<CourseSummaryDto[]> {
+		const filter = this.filter;
+		if (!isTauri() || !filter.account_id) {
 			return this.courses;
 		}
 
@@ -142,12 +182,14 @@ export class LibraryStore {
 
 		try {
 			const loaded = await queryCourses({
-				account_id: this.filter.account_id ?? null,
-				search: this.filter.search?.trim() ? this.filter.search.trim() : null,
-				drm_only: this.filter.drm_only ? true : null,
-				offline_only: this.filter.offline_only ? true : null,
-				min_rating: this.filter.min_rating ?? null,
-				sort_by: this.filter.sort_by ?? 'last_accessed'
+				account_id: filter.account_id,
+				search: filter.search?.trim() || null,
+				drm_only: filter.drm_only ? true : null,
+				offline_only: filter.offline_only ? true : null,
+				min_rating: filter.min_rating ?? null,
+				sort_by: filter.sort_by ?? 'last_accessed',
+				limit: filter.limit,
+				offset: filter.offset
 			});
 
 			if (requestId !== this.coursesRequestId) {
@@ -173,6 +215,9 @@ export class LibraryStore {
 		accountId: string,
 		openWorkspace = true
 	): Promise<CourseCurriculumDto | null> {
+		if (this.selectedCourseId !== courseId || this.selectedAccountId !== accountId) {
+			this.curriculum = null;
+		}
 		this.selectedCourseId = courseId;
 		this.selectedAccountId = accountId;
 

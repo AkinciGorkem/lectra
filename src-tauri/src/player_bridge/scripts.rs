@@ -1,6 +1,11 @@
 use super::PlayerAction;
 
 pub const ENGINE_A_INIT_SCRIPT: &str = r#"(() => {
+  if (window.top !== window || location.protocol !== 'https:' || location.port ||
+      !/^[a-z0-9-]+\.udemy\.com$/i.test(location.hostname) ||
+      !/^(?:\/[a-z]{2}(?:-[a-z]{2})?)?\/course\/(?:draft\/\d+|[^/]+)\/learn(?:\/|$)/i.test(location.pathname)) {
+    return;
+  }
   if (window.__lectraScrubberInstalled) {
     return;
   }

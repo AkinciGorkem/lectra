@@ -41,7 +41,6 @@ import type {
 } from '../types';
 
 export const WEBVIEW_READY_EVENT = 'lectra://webview-ready';
-export const ACCOUNT_AUTHENTICATED_EVENT = 'lectra://account-authenticated';
 export const PLAYER_CONTROL_EVENT = 'lectra://player-control';
 export const SMTC_COMMAND_EVENT = 'lectra://smtc-command';
 export const SHORTCUT_LOCK_CHANGED_EVENT = 'lectra://shortcut-lock-changed';
@@ -59,6 +58,7 @@ export interface OpenLoginWebviewArgs {
 	label: string;
 	accountType: AccountType;
 	portalSubdomain?: string;
+	accountId?: string;
 }
 
 export function getWindowBackdropStatus(): Promise<BackdropStatus> {
@@ -74,7 +74,8 @@ export function openLoginWebview(args: OpenLoginWebviewArgs): Promise<AccountDto
 	return invoke<AccountDto>('open_login_webview', {
 		label: args.label,
 		accountType: args.accountType,
-		portalSubdomain: trimmedSubdomain ? trimmedSubdomain : null
+		portalSubdomain: trimmedSubdomain ?? null,
+		accountId: args.accountId ?? null
 	});
 }
 
@@ -286,6 +287,10 @@ export function getCourseCurriculum(
 		courseId,
 		accountId
 	});
+}
+
+export function resolveHandoffLecture(accountId: string, remoteId: number): Promise<number | null> {
+	return invoke<number | null>('resolve_handoff_lecture', { accountId, remoteId });
 }
 
 export function toggleSectionPruned(sectionId: number, pruned: boolean): Promise<number> {

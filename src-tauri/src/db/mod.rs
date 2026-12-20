@@ -13,10 +13,24 @@ struct Migration {
     sql: &'static str,
 }
 
-const MIGRATIONS: &[Migration] = &[Migration {
-    version: 1,
-    sql: include_str!("../../migrations/0001_initial_schema.sql"),
-}];
+const MIGRATIONS: &[Migration] = &[
+    Migration {
+        version: 1,
+        sql: include_str!("../../migrations/0001_initial_schema.sql"),
+    },
+    Migration {
+        version: 2,
+        sql: include_str!("../../migrations/0002_sync_identity.sql"),
+    },
+    Migration {
+        version: 3,
+        sql: include_str!("../../migrations/0003_course_slug.sql"),
+    },
+    Migration {
+        version: 4,
+        sql: include_str!("../../migrations/0004_course_path.sql"),
+    },
+];
 
 const PRAGMAS_SQL: &str = "
     PRAGMA journal_mode = WAL;

@@ -1,40 +1,36 @@
+pub(crate) mod course_route;
 pub mod drm;
+mod payload;
+mod persistence;
+pub(crate) mod webview;
 
-use std::collections::{HashMap, HashSet};
-use std::fmt;
 use std::future::Future;
-use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use chrono::Utc;
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
-use tauri::webview::{Cookie, PageLoadEvent};
-use tauri::{Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
-use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 use url::Url;
-use uuid::Uuid;
 
-use crate::auth::{self, AccountSecrets, AccountType, CookieRecord, CredentialStore};
+use crate::auth::{self, AccountDto, AccountSecrets, CredentialStore};
 use crate::db::Database;
 use crate::error::{AppError, AppResult};
 use crate::state::AppState;
+use payload::{decode_page, CoursePages, CurriculumPages, Cursor};
+use persistence::{persist_synced_courses, persist_synced_curriculum};
 
 pub const DIRECT_HTTP_USER_AGENT: &str = "Lectra/0.1.0 (+https://github.com/AkinciGorkem/lectra)";
 
-const SYNC_BRIDGE_WINDOW_PREFIX: &str = "sync-bridge-";
-const WEBVIEW_FETCH_TIMEOUT: Duration = Duration::from_secs(30);
-const WEBVIEW_LOAD_TIMEOUT: Duration = Duration::from_secs(20);
-const MAX_SYNC_PAGES: usize = 50;
-const COURSE_FIELDS: &str = "id,title,visible_instructors,image_480x270,estimated_content_length,avg_rating_recent,completion_ratio,course_is_drmed";
-const LECTURE_FIELDS: &str = "id,title,object_index,asset,supplementary_assets,is_drmed";
+const SUBSCRIBED_PATH: &str = "/api-2.0/users/me/subscribed-courses/";
+const ENROLLMENTS_PATH: &str = "/api-2.0/users/me/subscription-course-enrollments/";
+const COURSE_FIELDS: &str = "id,title,url,visible_instructors,image_480x270,estimated_content_length,avg_rating_recent,completion_ratio,course_is_drmed";
+const LECTURE_FIELDS: &str =
+    "id,title,object_index,asset,supplementary_assets,is_drmed,media_license_token";
 const ASSET_FIELDS: &str =
-    "asset_type,time_estimation,is_drmed,media_license_token,media_sources,stream_urls";
+    "id,title,asset_type,time_estimation,is_drmed,media_license_token,media_sources,stream_urls,drm_key_system";
 const CHAPTER_FIELDS: &str = "id,title,object_index";
-const QUIZ_FIELDS: &str = "id,title,object_index";
-const LECTURE_TITLE_FTS_SOURCE: &str = "lecture_title";
+const QUIZ_FIELDS: &str = "id,title,object_index,type";
 
 pub fn portal_base_url(portal_subdomain: &str) -> AppResult<String> {
     let portal = auth::validate_portal_subdomain(portal_subdomain)?;
@@ -44,14 +40,14 @@ pub fn portal_base_url(portal_subdomain: &str) -> AppResult<String> {
 pub fn subscribed_courses_url(portal_subdomain: &str) -> AppResult<String> {
     let base = portal_base_url(portal_subdomain)?;
     Ok(format!(
-        "{base}/api-2.0/users/me/subscribed-courses?page_size=100&fields[course]={COURSE_FIELDS}"
+        "{base}{SUBSCRIBED_PATH}?page_size=100&fields[course]={COURSE_FIELDS}"
     ))
 }
 
 pub fn subscription_course_enrollments_url(portal_subdomain: &str) -> AppResult<String> {
     let base = portal_base_url(portal_subdomain)?;
     Ok(format!(
-        "{base}/api-2.0/users/me/subscription-course-enrollments?page_size=100&fields[course]={COURSE_FIELDS}"
+        "{base}{ENROLLMENTS_PATH}?page_size=100&fields[course]={COURSE_FIELDS}"
     ))
 }
 
@@ -63,7 +59,7 @@ pub fn curriculum_items_url(portal_subdomain: &str, course_id: i64) -> AppResult
     }
     let base = portal_base_url(portal_subdomain)?;
     Ok(format!(
-        "{base}/api-2.0/courses/{course_id}/cached-subscriber-curriculum-items?page_size=200&fields[lecture]={LECTURE_FIELDS}&fields[asset]={ASSET_FIELDS}&fields[chapter]={CHAPTER_FIELDS}&fields[quiz]={QUIZ_FIELDS}"
+        "{base}/api-2.0/courses/{course_id}/cached-subscriber-curriculum-items/?page_size=200&fields[lecture]={LECTURE_FIELDS}&fields[asset]={ASSET_FIELDS}&fields[chapter]={CHAPTER_FIELDS}&fields[quiz]={QUIZ_FIELDS}&fields[practice]={CHAPTER_FIELDS}"
     ))
 }
 
@@ -101,79 +97,19 @@ pub struct WebviewFetchResponse {
     pub body: String,
 }
 
-#[derive(Default)]
-pub struct PendingWebviewFetches {
-    pending: Mutex<HashMap<String, oneshot::Sender<WebviewFetchResponse>>>,
-}
-
-impl fmt::Debug for PendingWebviewFetches {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let count = self
-            .pending
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .len();
-        f.debug_struct("PendingWebviewFetches")
-            .field("pending_count", &count)
-            .finish()
-    }
-}
-
-impl PendingWebviewFetches {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn register(&self, request_id: String) -> oneshot::Receiver<WebviewFetchResponse> {
-        let (tx, rx) = oneshot::channel();
-        let mut guard = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
-        guard.insert(request_id, tx);
-        rx
-    }
-
-    pub fn complete(&self, response: WebviewFetchResponse) -> bool {
-        let sender = {
-            let mut guard = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
-            guard.remove(&response.request_id)
-        };
-        match sender {
-            Some(tx) => tx.send(response).is_ok(),
-            None => false,
-        }
-    }
-
-    pub fn remove(&self, request_id: &str) {
-        let mut guard = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
-        guard.remove(request_id);
-    }
-
-    pub fn clear(&self) {
-        let mut guard = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
-        guard.clear();
-    }
-}
-
-struct PendingFetchGuard<'a> {
-    registry: &'a PendingWebviewFetches,
-    request_id: String,
-}
-
-impl Drop for PendingFetchGuard<'_> {
-    fn drop(&mut self) {
-        self.registry.remove(&self.request_id);
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ParsedCourse {
     pub id: i64,
     pub title: String,
+    remote_course_path: Option<String>,
     pub instructor_name: Option<String>,
     pub thumbnail_url: Option<String>,
     pub total_duration_sec: i64,
     pub avg_rating: f64,
     pub completion_ratio: f64,
     pub is_drm_flagged: bool,
+    drm_explicitly_clear: bool,
+    metric_presence: u8,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -205,6 +141,7 @@ pub struct ParsedSection {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ParsedLecture {
     pub id: i64,
+    pub remote_class: String,
     pub section_id: i64,
     pub object_index: i64,
     pub title: String,
@@ -215,299 +152,44 @@ pub struct ParsedLecture {
     pub attachments_json: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ParsedCurriculum {
     pub sections: Vec<ParsedSection>,
     pub lectures: Vec<ParsedLecture>,
+    pub authoritative: bool,
 }
 
-fn looks_like_html_or_challenge(body: &str) -> bool {
-    let trimmed = body.trim_start();
-    if trimmed.starts_with('<') {
-        return true;
-    }
-    let lowered = trimmed.to_ascii_lowercase();
-    lowered.contains("<!doctype html")
-        || lowered.contains("cf-challenge")
-        || lowered.contains("just a moment")
-}
-
-fn validate_and_extract_results(
-    status: u16,
-    body: &str,
-) -> AppResult<(Vec<Value>, Option<String>)> {
-    if matches!(status, 401 | 403 | 429) {
-        return Err(AppError::SessionOrCloudflareChallenge(format!(
-            "Udemy API rejected request with HTTP {status}"
-        )));
-    }
-
-    if looks_like_html_or_challenge(body) {
-        return Err(AppError::SessionOrCloudflareChallenge(format!(
-            "Udemy API returned HTML/Cloudflare interstitial (HTTP {status})"
-        )));
-    }
-
-    if !(200..300).contains(&status) {
-        return Err(AppError::SessionOrCloudflareChallenge(format!(
-            "unexpected HTTP {status} response from Udemy API"
-        )));
-    }
-
-    let parsed: Value = serde_json::from_str(body).map_err(|err| {
-        AppError::SessionOrCloudflareChallenge(format!(
-            "Udemy API returned non-JSON payload (HTTP {status}): {err}"
-        ))
-    })?;
-
-    let Some(obj) = parsed.as_object() else {
-        return Err(AppError::SessionOrCloudflareChallenge(
-            "Udemy API response JSON root is not an object".to_string(),
-        ));
-    };
-
-    let Some(results) = obj.get("results").and_then(Value::as_array) else {
-        return Err(AppError::SessionOrCloudflareChallenge(
-            "Udemy API response missing required 'results' array".to_string(),
-        ));
-    };
-
-    let next_url = obj
-        .get("next")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
-
-    Ok((results.clone(), next_url))
-}
-
-fn parse_instructor_names(course_obj: &serde_json::Map<String, Value>) -> Option<String> {
-    let instructors = course_obj
-        .get("visible_instructors")
-        .and_then(Value::as_array)?;
-    let names: Vec<&str> = instructors
-        .iter()
-        .filter_map(|entry| {
-            entry
-                .get("display_name")
-                .and_then(Value::as_str)
-                .or_else(|| entry.get("title").and_then(Value::as_str))
-                .map(str::trim)
-                .filter(|name| !name.is_empty())
-        })
-        .collect();
-    if names.is_empty() {
-        None
-    } else {
-        Some(names.join(", "))
-    }
-}
-
-fn parse_course_item(item: &Value) -> Option<ParsedCourse> {
-    let course_obj = item
-        .get("course")
-        .and_then(Value::as_object)
-        .or_else(|| item.as_object())?;
-
-    let id = course_obj.get("id").and_then(Value::as_i64)?;
-    let title = course_obj
-        .get("title")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|t| !t.is_empty())?
-        .to_string();
-
-    let instructor_name = parse_instructor_names(course_obj);
-    let thumbnail_url = course_obj
-        .get("image_480x270")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
-
-    let estimated_minutes = course_obj
-        .get("estimated_content_length")
-        .and_then(Value::as_i64)
-        .unwrap_or(0)
-        .max(0);
-    let total_duration_sec = estimated_minutes.saturating_mul(60);
-
-    let avg_rating = course_obj
-        .get("avg_rating_recent")
-        .and_then(Value::as_f64)
-        .filter(|v| v.is_finite())
-        .unwrap_or(0.0);
-
-    let completion_ratio = course_obj
-        .get("completion_ratio")
-        .and_then(Value::as_f64)
-        .filter(|v| v.is_finite())
-        .unwrap_or(0.0);
-
-    let is_drm_flagged = drm::detect_course_drm(item);
-
-    Some(ParsedCourse {
-        id,
-        title,
-        instructor_name,
-        thumbnail_url,
-        total_duration_sec,
-        avg_rating,
-        completion_ratio,
-        is_drm_flagged,
-    })
-}
-
-fn parse_courses_page(status: u16, body: &str) -> AppResult<(Vec<ParsedCourse>, Option<String>)> {
-    let (results, next_url) = validate_and_extract_results(status, body)?;
-    let courses = results.iter().filter_map(parse_course_item).collect();
-    Ok((courses, next_url))
-}
-
-pub fn parse_courses_payload(status: u16, body: &str) -> AppResult<Vec<ParsedCourse>> {
-    let (courses, _) = parse_courses_page(status, body)?;
-    Ok(courses)
-}
-
-fn classify_lecture_asset_type(
-    item_class: &str,
-    item_obj: &serde_json::Map<String, Value>,
-) -> LectureAssetType {
-    match item_class {
-        "quiz" => {
-            if item_obj
-                .get("type")
-                .and_then(Value::as_str)
-                .is_some_and(|t| t.eq_ignore_ascii_case("coding-problem"))
-            {
-                LectureAssetType::CodingExercise
-            } else {
-                LectureAssetType::Quiz
-            }
-        }
-        "practice" => LectureAssetType::CodingExercise,
-        _ => {
-            let asset_type = item_obj
-                .get("asset")
-                .and_then(Value::as_object)
-                .and_then(|asset| asset.get("asset_type"))
-                .and_then(Value::as_str)
-                .unwrap_or_default();
-
-            if asset_type.eq_ignore_ascii_case("video")
-                || asset_type.eq_ignore_ascii_case("videomashup")
-            {
-                LectureAssetType::Video
-            } else if asset_type.eq_ignore_ascii_case("quiz") {
-                LectureAssetType::Quiz
-            } else if asset_type.eq_ignore_ascii_case("codingexercise")
-                || asset_type.eq_ignore_ascii_case("practice")
-            {
-                LectureAssetType::CodingExercise
-            } else {
-                LectureAssetType::Article
-            }
+impl Default for ParsedCurriculum {
+    fn default() -> Self {
+        Self {
+            sections: Vec::new(),
+            lectures: Vec::new(),
+            authoritative: true,
         }
     }
 }
 
-fn parse_curriculum_page(
-    status: u16,
-    body: &str,
-    mut current_section_id: Option<i64>,
-    course_is_drm_flagged: bool,
-) -> AppResult<(ParsedCurriculum, Option<i64>, Option<String>)> {
-    let (results, next_url) = validate_and_extract_results(status, body)?;
-    let mut curriculum = ParsedCurriculum::default();
-
-    for item in &results {
-        let Some(obj) = item.as_object() else {
-            continue;
-        };
-        let Some(item_class) = obj.get("_class").and_then(Value::as_str) else {
-            continue;
-        };
-        let Some(id) = obj.get("id").and_then(Value::as_i64) else {
-            continue;
-        };
-        let object_index = obj.get("object_index").and_then(Value::as_i64).unwrap_or(0);
-        let title = obj
-            .get("title")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|t| !t.is_empty())
-            .unwrap_or("Untitled")
-            .to_string();
-
-        match item_class {
-            "chapter" => {
-                current_section_id = Some(id);
-                curriculum.sections.push(ParsedSection {
-                    id,
-                    object_index,
-                    title,
-                });
-            }
-            "lecture" | "quiz" | "practice" => {
-                let section_id = match current_section_id {
-                    Some(existing) => existing,
-                    None => {
-                        let fallback_id = -id.abs().max(1);
-                        current_section_id = Some(fallback_id);
-                        curriculum.sections.push(ParsedSection {
-                            id: fallback_id,
-                            object_index: 0,
-                            title: "General".to_string(),
-                        });
-                        fallback_id
-                    }
-                };
-
-                let asset_type = classify_lecture_asset_type(item_class, obj);
-                let duration_sec = obj
-                    .get("asset")
-                    .and_then(Value::as_object)
-                    .and_then(|asset| asset.get("time_estimation"))
-                    .and_then(Value::as_i64)
-                    .unwrap_or(0)
-                    .max(0);
-
-                let is_drm_protected = drm::detect_lecture_drm(item, course_is_drm_flagged);
-                let stream_url_cache = drm::extract_non_drm_stream_url(item, is_drm_protected);
-
-                let attachments_json =
-                    match obj.get("supplementary_assets").and_then(Value::as_array) {
-                        Some(assets) => serde_json::to_string(assets)?,
-                        None => "[]".to_string(),
-                    };
-
-                curriculum.lectures.push(ParsedLecture {
-                    id,
-                    section_id,
-                    object_index,
-                    title,
-                    asset_type,
-                    duration_sec,
-                    is_drm_protected,
-                    stream_url_cache,
-                    attachments_json,
-                });
-            }
-            _ => {}
-        }
+#[cfg(test)]
+fn parse_courses_payload(status: u16, body: &str) -> AppResult<Vec<ParsedCourse>> {
+    let page = decode_page(status, body, "courses")?;
+    let mut courses = CoursePages::default();
+    courses.parse(&page.results, "courses", 1);
+    if courses.invalid > 0 {
+        return Err(AppError::Sync("Invalid course identities.".into()));
     }
-
-    Ok((curriculum, current_section_id, next_url))
+    Ok(courses.finalize())
 }
 
-pub fn parse_curriculum_payload(
+#[cfg(test)]
+fn parse_curriculum_payload(
     status: u16,
     body: &str,
-    course_is_drm_flagged: bool,
+    course_drm: bool,
 ) -> AppResult<ParsedCurriculum> {
-    let (curriculum, _, _) = parse_curriculum_page(status, body, None, course_is_drm_flagged)?;
-    Ok(curriculum)
+    let page = decode_page(status, body, "curriculum")?;
+    let mut combined = CurriculumPages::default();
+    combined.parse_curriculum_page(&page.results, course_drm, 1)?;
+    Ok(combined.curriculum)
 }
 
 fn has_valid_session_cookie(secrets: &AccountSecrets) -> bool {
@@ -530,7 +212,10 @@ fn validate_same_portal_url(raw_url: &str, portal_subdomain: &str) -> AppResult<
     }
     .map_err(|err| AppError::InvalidInput(format!("invalid Udemy API URL: {err}")))?;
 
-    if parsed.scheme() != "https" || parsed.host_str() != Some(expected_host.as_str()) {
+    if !webview::secure_origin(&parsed)
+        || parsed.fragment().is_some()
+        || parsed.origin() != origin.origin()
+    {
         return Err(AppError::InvalidInput(format!(
             "API URL host must match https://{expected_host}"
         )));
@@ -538,624 +223,340 @@ fn validate_same_portal_url(raw_url: &str, portal_subdomain: &str) -> AppResult<
     Ok(parsed)
 }
 
-fn sync_bridge_window_label(account_id: &str) -> String {
-    let sanitized: String = account_id
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                c
-            } else {
-                '-'
-            }
-        })
-        .collect();
-    format!("{SYNC_BRIDGE_WINDOW_PREFIX}{sanitized}")
-}
-
-fn seed_webview_cookies(window: &WebviewWindow, cookies: &[CookieRecord], portal_subdomain: &str) {
-    let default_domain = format!("{portal_subdomain}.udemy.com");
-    for record in cookies {
-        if record.value.trim().is_empty() {
-            continue;
-        }
-        let domain = if record.domain.trim().is_empty() {
-            default_domain.clone()
-        } else {
-            record.domain.trim().to_string()
-        };
-        let path = record
-            .path
-            .as_deref()
-            .filter(|p| !p.trim().is_empty())
-            .unwrap_or("/")
-            .to_string();
-
-        let cookie = Cookie::build((record.name.clone(), record.value.clone()))
-            .domain(domain)
-            .path(path)
-            .secure(record.secure)
-            .http_only(record.http_only)
-            .build();
-
-        if let Err(err) = window.set_cookie(cookie) {
-            tracing::warn!(
-                cookie_name = %record.name,
-                error = %err,
-                "failed to seed session cookie into sync bridge webview"
-            );
-        }
-    }
-}
-
-fn build_webview_fetch_script(request_id: &str, url: &str) -> AppResult<String> {
-    let request_id_json = serde_json::to_string(request_id)?;
-    let url_json = serde_json::to_string(url)?;
-    Ok(format!(
-        r#"(async () => {{
-  const requestId = {request_id_json};
-  const targetUrl = {url_json};
-  const postResult = async (status, body) => {{
-    const invoke = window.__TAURI_INTERNALS__ && window.__TAURI_INTERNALS__.invoke;
-    if (typeof invoke === "function") {{
-      await invoke("complete_webview_fetch", {{
-        request_id: requestId,
-        status,
-        body,
-      }});
-    }}
-  }};
-  try {{
-    const response = await fetch(targetUrl, {{
-      method: "GET",
-      credentials: "include",
-      headers: {{
-        "Accept": "application/json",
-      }},
-    }});
-    const body = await response.text();
-    await postResult(response.status, body);
-  }} catch (err) {{
-    await postResult(0, String(err));
-  }}
-}})();"#
-    ))
-}
-
-async fn ensure_sync_bridge_window(
-    app: &tauri::AppHandle,
-    state: &AppState,
-    account_id: &str,
-    portal_subdomain: &str,
-    secrets: &AccountSecrets,
-    cancel: &CancellationToken,
-) -> AppResult<WebviewWindow> {
-    let label = sync_bridge_window_label(account_id);
-    let portal_origin = Url::parse(&format!("{}/", portal_base_url(portal_subdomain)?))
-        .map_err(|err| AppError::InvalidInput(format!("invalid portal origin URL: {err}")))?;
-
-    if let Some(existing) = app.get_webview_window(&label) {
-        let on_target_host = existing
-            .url()
-            .ok()
-            .and_then(|u| u.host_str().map(str::to_string))
-            .as_deref()
-            == portal_origin.host_str();
-        if on_target_host {
-            seed_webview_cookies(&existing, &secrets.cookies, portal_subdomain);
-            return Ok(existing);
-        }
-        let _ = existing.close();
-    }
-
-    let (ready_tx, ready_rx) = oneshot::channel::<()>();
-    let ready_tx = Arc::new(Mutex::new(Some(ready_tx)));
-    let profile_dir = state.data_dir.join("webviews").join(&label);
-
-    let window = WebviewWindowBuilder::new(app, &label, WebviewUrl::External(portal_origin))
-        .title("Lectra Sync Bridge")
-        .visible(false)
-        .skip_taskbar(true)
-        .decorations(false)
-        .focused(false)
-        .inner_size(800.0, 600.0)
-        .position(-32000.0, -32000.0)
-        .data_directory(profile_dir)
-        .on_page_load(move |_window, payload| {
-            if payload.event() == PageLoadEvent::Finished {
-                if let Some(tx) = ready_tx
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .take()
-                {
-                    let _ = tx.send(());
-                }
-            }
-        })
-        .build()
-        .map_err(|err| {
-            AppError::Windowing(format!(
-                "failed to create hidden sync bridge webview: {err}"
-            ))
-        })?;
-
-    seed_webview_cookies(&window, &secrets.cookies, portal_subdomain);
-
-    tokio::select! {
-        _ = cancel.cancelled() => {
-            return Err(AppError::Cancelled);
-        }
-        _ = tokio::time::sleep(WEBVIEW_LOAD_TIMEOUT) => {
-            return Err(AppError::SessionOrCloudflareChallenge(
-                "timed out waiting for Udemy portal WebView2 session to initialize".to_string(),
-            ));
-        }
-        result = ready_rx => {
-            if result.is_err() {
-                return Err(AppError::SessionOrCloudflareChallenge(
-                    "sync bridge WebView2 closed before page load finished".to_string(),
-                ));
-            }
-        }
-    }
-
-    // Re-seed cookies after initial portal navigation in case WebView2 initialized its cookie
-    // store asynchronously on first load.
-    seed_webview_cookies(&window, &secrets.cookies, portal_subdomain);
-    Ok(window)
-}
-
-#[tauri::command(rename_all = "snake_case")]
-pub fn complete_webview_fetch(
-    state: tauri::State<'_, AppState>,
-    request_id: String,
-    status: u16,
-    body: String,
-) -> AppResult<()> {
-    let response = WebviewFetchResponse {
-        request_id,
-        status,
-        body,
-    };
-    let _ = state.webview_fetches.complete(response);
-    Ok(())
-}
-
-pub async fn fetch_json_via_webview(
-    app: &tauri::AppHandle,
-    state: &AppState,
-    account_id: &str,
-    portal_subdomain: &str,
-    secrets: &AccountSecrets,
-    url: &str,
-    cancel: CancellationToken,
-) -> AppResult<WebviewFetchResponse> {
+fn check_cancel(cancel: &CancellationToken) -> AppResult<()> {
     if cancel.is_cancelled() {
-        return Err(AppError::Cancelled);
-    }
-
-    let validated_url = validate_same_portal_url(url, portal_subdomain)?;
-
-    if !has_valid_session_cookie(secrets) {
-        return Err(AppError::SessionOrCloudflareChallenge(
-            "missing authenticated Udemy session cookies; sign in again".to_string(),
-        ));
-    }
-
-    let window =
-        ensure_sync_bridge_window(app, state, account_id, portal_subdomain, secrets, &cancel)
-            .await?;
-
-    let request_id = Uuid::new_v4().to_string();
-    let rx = state.webview_fetches.register(request_id.clone());
-    let _guard = PendingFetchGuard {
-        registry: state.webview_fetches.as_ref(),
-        request_id: request_id.clone(),
-    };
-
-    let script = build_webview_fetch_script(&request_id, validated_url.as_str())?;
-    window.eval(&script).map_err(|err| {
-        AppError::SessionOrCloudflareChallenge(format!(
-            "failed to execute WebView2 fetch script: {err}"
-        ))
-    })?;
-
-    tokio::select! {
-        _ = cancel.cancelled() => Err(AppError::Cancelled),
-        _ = tokio::time::sleep(WEBVIEW_FETCH_TIMEOUT) => Err(AppError::SessionOrCloudflareChallenge(
-            "WebView2 API fetch timed out (possible Cloudflare challenge or expired session)".to_string(),
-        )),
-        result = rx => match result {
-            Ok(resp) if resp.status == 0 => Err(AppError::SessionOrCloudflareChallenge(format!(
-                "WebView2 fetch network failure: {}",
-                resp.body
-            ))),
-            Ok(resp) => Ok(resp),
-            Err(_) => Err(AppError::SessionOrCloudflareChallenge(
-                "WebView2 fetch channel closed before response arrived".to_string(),
-            )),
-        },
-    }
-}
-
-pub fn persist_synced_course(
-    db: &Database,
-    account_id: &str,
-    course: &ParsedCourse,
-) -> AppResult<()> {
-    let synced_at = Utc::now().timestamp();
-    db.with_tx(|tx| {
-        tx.execute(
-            "INSERT INTO courses (
-                id,
-                account_id,
-                title,
-                instructor_name,
-                thumbnail_url,
-                total_duration_sec,
-                avg_rating,
-                completion_ratio,
-                is_drm_flagged
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
-             ON CONFLICT(id, account_id) DO UPDATE SET
-                title = excluded.title,
-                instructor_name = excluded.instructor_name,
-                thumbnail_url = excluded.thumbnail_url,
-                total_duration_sec = excluded.total_duration_sec,
-                avg_rating = excluded.avg_rating,
-                completion_ratio = excluded.completion_ratio,
-                is_drm_flagged = excluded.is_drm_flagged",
-            params![
-                course.id,
-                account_id,
-                course.title,
-                course.instructor_name,
-                course.thumbnail_url,
-                course.total_duration_sec,
-                course.avg_rating,
-                course.completion_ratio,
-                i64::from(course.is_drm_flagged),
-            ],
-        )?;
-        tx.execute(
-            "UPDATE accounts SET last_sync_at = ?1 WHERE id = ?2",
-            params![synced_at, account_id],
-        )?;
+        Err(AppError::Cancelled)
+    } else {
         Ok(())
-    })
-}
-
-pub fn persist_synced_curriculum(
-    db: &Database,
-    account_id: &str,
-    course_id: i64,
-    curriculum: &ParsedCurriculum,
-) -> AppResult<usize> {
-    let synced_at = Utc::now().timestamp();
-    db.with_tx(|tx| {
-        for section in &curriculum.sections {
-            tx.execute(
-                "INSERT INTO sections (id, course_id, account_id, object_index, title)
-                 VALUES (?1, ?2, ?3, ?4, ?5)
-                 ON CONFLICT(id) DO UPDATE SET
-                    course_id = excluded.course_id,
-                    account_id = excluded.account_id,
-                    object_index = excluded.object_index,
-                    title = excluded.title",
-                params![
-                    section.id,
-                    course_id,
-                    account_id,
-                    section.object_index,
-                    section.title,
-                ],
-            )?;
-        }
-
-        for lecture in &curriculum.lectures {
-            let stream_url_cache = if lecture.is_drm_protected {
-                None
-            } else {
-                lecture.stream_url_cache.as_deref()
-            };
-
-            tx.execute(
-                "INSERT INTO lectures (
-                    id,
-                    section_id,
-                    course_id,
-                    account_id,
-                    object_index,
-                    title,
-                    asset_type,
-                    duration_sec,
-                    is_drm_protected,
-                    stream_url_cache,
-                    attachments_json
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
-                 ON CONFLICT(id) DO UPDATE SET
-                    section_id = excluded.section_id,
-                    course_id = excluded.course_id,
-                    account_id = excluded.account_id,
-                    object_index = excluded.object_index,
-                    title = excluded.title,
-                    asset_type = excluded.asset_type,
-                    duration_sec = excluded.duration_sec,
-                    is_drm_protected = excluded.is_drm_protected,
-                    stream_url_cache = excluded.stream_url_cache,
-                    attachments_json = excluded.attachments_json",
-                params![
-                    lecture.id,
-                    lecture.section_id,
-                    course_id,
-                    account_id,
-                    lecture.object_index,
-                    lecture.title,
-                    lecture.asset_type.as_db_str(),
-                    lecture.duration_sec,
-                    i64::from(lecture.is_drm_protected),
-                    stream_url_cache,
-                    lecture.attachments_json,
-                ],
-            )?;
-
-            tx.execute(
-                "DELETE FROM library_search_fts
-                 WHERE lecture_id = ?1 AND source_type = ?2",
-                params![lecture.id, LECTURE_TITLE_FTS_SOURCE],
-            )?;
-            tx.execute(
-                "INSERT INTO library_search_fts (source_type, course_id, lecture_id, timestamp_ms, content)
-                 VALUES (?1, ?2, ?3, 0, ?4)",
-                params![
-                    LECTURE_TITLE_FTS_SOURCE,
-                    course_id,
-                    lecture.id,
-                    lecture.title,
-                ],
-            )?;
-        }
-
-        tx.execute(
-            "UPDATE accounts SET last_sync_at = ?1 WHERE id = ?2",
-            params![synced_at, account_id],
-        )?;
-
-        Ok(curriculum.lectures.len())
-    })
+    }
 }
 
 async fn fetch_all_courses_pages<F, Fut>(
-    initial_url: String,
-    portal_subdomain: &str,
-    secrets: &AccountSecrets,
+    initial: Url,
+    pages: &mut CoursePages,
     cancel: &CancellationToken,
     fetcher: &mut F,
-) -> AppResult<Vec<ParsedCourse>>
+) -> AppResult<bool>
 where
-    F: FnMut(String, AccountSecrets, String) -> Fut,
+    F: FnMut(Url) -> Fut,
     Fut: Future<Output = AppResult<WebviewFetchResponse>>,
 {
-    let mut courses = Vec::new();
-    let mut next_url = Some(initial_url);
-    let mut pages_fetched = 0usize;
-
-    while let Some(url) = next_url.take() {
-        if cancel.is_cancelled() {
-            return Err(AppError::Cancelled);
+    let optional = initial.path() == ENROLLMENTS_PATH;
+    let endpoint = if optional {
+        "subscription enrollments"
+    } else {
+        "purchased courses"
+    };
+    let mut cursor = Cursor::new(&initial);
+    let mut next = Some(initial);
+    let mut number = 0;
+    while let Some(url) = next {
+        check_cancel(cancel)?;
+        let response = fetcher(url.clone()).await;
+        check_cancel(cancel)?;
+        let response = response?;
+        number += 1;
+        tracing::debug!(
+            endpoint,
+            page = number,
+            status = response.status,
+            "received Udemy page"
+        );
+        if optional && matches!(response.status, 403 | 404) {
+            *pages = CoursePages::default();
+            return Ok(false);
         }
-        if pages_fetched >= MAX_SYNC_PAGES {
-            break;
-        }
-        pages_fetched += 1;
-
-        let validated = validate_same_portal_url(&url, portal_subdomain)?;
-        let resp = fetcher(
-            portal_subdomain.to_string(),
-            secrets.clone(),
-            validated.to_string(),
-        )
-        .await?;
-        let (page_courses, page_next) = parse_courses_page(resp.status, &resp.body)?;
-        courses.extend(page_courses);
-        next_url = page_next;
+        let page = decode_page(response.status, &response.body, endpoint)?;
+        pages.parse(&page.results, endpoint, number);
+        next = cursor.next(&url, page.next)?;
     }
+    Ok(true)
+}
 
-    Ok(courses)
+enum CurriculumFailure {
+    Local(AppError),
+    Fatal(AppError),
+}
+
+impl From<AppError> for CurriculumFailure {
+    fn from(error: AppError) -> Self {
+        if matches!(error, AppError::Sync(_)) {
+            Self::Local(error)
+        } else {
+            Self::Fatal(error)
+        }
+    }
 }
 
 async fn fetch_full_curriculum<F, Fut>(
     course_id: i64,
     course_is_drm_flagged: bool,
     portal_subdomain: &str,
-    secrets: &AccountSecrets,
     cancel: &CancellationToken,
     fetcher: &mut F,
-) -> AppResult<ParsedCurriculum>
+) -> Result<ParsedCurriculum, CurriculumFailure>
 where
-    F: FnMut(String, AccountSecrets, String) -> Fut,
+    F: FnMut(Url) -> Fut,
     Fut: Future<Output = AppResult<WebviewFetchResponse>>,
 {
-    let mut combined = ParsedCurriculum::default();
-    let mut current_section_id: Option<i64> = None;
-    let mut next_url = Some(curriculum_items_url(portal_subdomain, course_id)?);
-    let mut pages_fetched = 0usize;
-
-    while let Some(url) = next_url.take() {
-        if cancel.is_cancelled() {
-            return Err(AppError::Cancelled);
-        }
-        if pages_fetched >= MAX_SYNC_PAGES {
-            break;
-        }
-        pages_fetched += 1;
-
-        let validated = validate_same_portal_url(&url, portal_subdomain)?;
-        let resp = fetcher(
-            portal_subdomain.to_string(),
-            secrets.clone(),
-            validated.to_string(),
-        )
-        .await?;
-        let (page_curriculum, last_section_id, page_next) = parse_curriculum_page(
-            resp.status,
-            &resp.body,
-            current_section_id,
-            course_is_drm_flagged,
-        )?;
-        current_section_id = last_section_id;
-        combined.sections.extend(page_curriculum.sections);
-        combined.lectures.extend(page_curriculum.lectures);
-        next_url = page_next;
+    let initial = validate_same_portal_url(
+        &curriculum_items_url(portal_subdomain, course_id)?,
+        portal_subdomain,
+    )?;
+    let mut cursor = Cursor::new(&initial);
+    let mut next = Some(initial);
+    let mut combined = CurriculumPages::default();
+    let mut number = 0;
+    while let Some(url) = next {
+        check_cancel(cancel)?;
+        let response = fetcher(url.clone()).await;
+        check_cancel(cancel)?;
+        let response = response.map_err(CurriculumFailure::Fatal)?;
+        number += 1;
+        tracing::debug!(
+            course_id,
+            page = number,
+            status = response.status,
+            "received Udemy curriculum page"
+        );
+        let page = decode_page(response.status, &response.body, "curriculum")?;
+        combined.parse_curriculum_page(&page.results, course_is_drm_flagged, number)?;
+        next = cursor.next(&url, page.next)?;
     }
+    Ok(combined.curriculum)
+}
 
-    Ok(combined)
+fn load_sync_session(
+    db: &Database,
+    credentials: &dyn CredentialStore,
+    account_id: &str,
+) -> AppResult<(AccountDto, AccountSecrets)> {
+    let mut account = auth::get_account_from_db(db, account_id)?
+        .ok_or_else(|| AppError::NotFound("Account not found.".into()))?;
+    let secrets = auth::load_account_secrets(credentials, &account.keyring_service_key)?
+        .filter(has_valid_session_cookie)
+        .ok_or_else(|| webview::session_error("Missing session cookies. Sign in again."))?;
+    let portal = auth::resolve_portal_subdomain(&secrets.cookies, &account.portal_subdomain)?;
+    if portal != account.portal_subdomain {
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE accounts SET portal_subdomain = ?1 WHERE id = ?2",
+                params![portal, account.id],
+            )?;
+            Ok(())
+        })?;
+        account.portal_subdomain = portal;
+    }
+    Ok((account, secrets))
 }
 
 async fn sync_account_library_with_fetcher<F, Fut, P>(
     db: &Database,
-    credentials: &dyn CredentialStore,
-    account_id: &str,
-    cancel: CancellationToken,
+    account: &AccountDto,
+    cancel: &CancellationToken,
     mut on_progress: P,
     mut fetcher: F,
 ) -> AppResult<SyncProgress>
 where
-    F: FnMut(String, AccountSecrets, String) -> Fut,
+    F: FnMut(Url) -> Fut,
     Fut: Future<Output = AppResult<WebviewFetchResponse>>,
     P: FnMut(SyncProgress),
 {
-    if cancel.is_cancelled() {
-        return Err(AppError::Cancelled);
-    }
-
-    let account = auth::get_account_from_db(db, account_id)?
-        .ok_or_else(|| AppError::NotFound(format!("account '{account_id}' not found")))?;
-
-    let secrets = auth::load_account_secrets(credentials, &account.keyring_service_key)?.unwrap_or(
-        AccountSecrets {
-            cookies: Vec::new(),
-            access_token: None,
-        },
-    );
-
-    let portal_subdomain = if secrets.cookies.is_empty() {
-        auth::validate_portal_subdomain(&account.portal_subdomain)
-            .map_err(|err| AppError::PortalResolutionFailed(err.to_string()))?
-    } else {
-        auth::resolve_portal_subdomain(&secrets.cookies)?
-    };
-
-    if portal_subdomain != account.portal_subdomain {
-        let mut updated = account.clone();
-        updated.portal_subdomain = portal_subdomain.clone();
-        auth::upsert_account(db, &updated)?;
-    }
-
-    on_progress(SyncProgress {
+    check_cancel(cancel)?;
+    let portal_subdomain = account.portal_subdomain.as_str();
+    let mut progress = SyncProgress {
         account_id: account.id.clone(),
-        stage: "fetching_courses".to_string(),
+        stage: "fetching_courses".into(),
         courses_synced: 0,
         total_courses: 0,
         lectures_synced: 0,
         current_course_title: None,
         message: format!("Fetching courses from {portal_subdomain}.udemy.com"),
-    });
-
-    let mut seen_course_ids = HashSet::new();
-    let mut courses = Vec::new();
-
-    let subscribed_url = subscribed_courses_url(&portal_subdomain)?;
-    for course in fetch_all_courses_pages(
-        subscribed_url,
-        &portal_subdomain,
-        &secrets,
-        &cancel,
-        &mut fetcher,
-    )
-    .await?
-    {
-        if seen_course_ids.insert(course.id) {
-            courses.push(course);
-        }
-    }
-
-    if matches!(
-        account.account_type,
-        AccountType::PersonalPlan | AccountType::Business | AccountType::Gale
-    ) {
-        let enrollments_url = subscription_course_enrollments_url(&portal_subdomain)?;
-        for course in fetch_all_courses_pages(
-            enrollments_url,
-            &portal_subdomain,
-            &secrets,
-            &cancel,
-            &mut fetcher,
-        )
-        .await?
-        {
-            if seen_course_ids.insert(course.id) {
-                courses.push(course);
-            }
-        }
-    }
-
-    let total_courses = courses.len();
-    let mut courses_synced = 0usize;
-    let mut lectures_synced = 0usize;
-
-    for course in &courses {
-        if cancel.is_cancelled() {
-            return Err(AppError::Cancelled);
-        }
-
-        on_progress(SyncProgress {
-            account_id: account.id.clone(),
-            stage: "syncing_curriculum".to_string(),
-            courses_synced,
-            total_courses,
-            lectures_synced,
-            current_course_title: Some(course.title.clone()),
-            message: format!("Syncing curriculum for {}", course.title),
-        });
-
-        persist_synced_course(db, &account.id, course)?;
-        let curriculum = fetch_full_curriculum(
-            course.id,
-            course.is_drm_flagged,
-            &portal_subdomain,
-            &secrets,
-            &cancel,
-            &mut fetcher,
-        )
-        .await?;
-        let count = persist_synced_curriculum(db, &account.id, course.id, &curriculum)?;
-
-        courses_synced += 1;
-        lectures_synced += count;
-    }
-
-    if total_courses == 0 {
-        let synced_at = Utc::now().timestamp();
-        db.with_conn(|conn| {
-            conn.execute(
-                "UPDATE accounts SET last_sync_at = ?1 WHERE id = ?2",
-                params![synced_at, account.id],
-            )?;
-            Ok(())
-        })?;
-    }
-
-    let final_progress = SyncProgress {
-        account_id: account.id,
-        stage: "completed".to_string(),
-        courses_synced,
-        total_courses,
-        lectures_synced,
-        current_course_title: None,
-        message: format!("Synced {courses_synced} courses and {lectures_synced} lectures"),
     };
-    on_progress(final_progress.clone());
-    Ok(final_progress)
+    on_progress(progress.clone());
+
+    let mut purchased = CoursePages::default();
+    let mut enrollments = CoursePages::default();
+    let list_result = async {
+        let subscribed_url =
+            validate_same_portal_url(&subscribed_courses_url(portal_subdomain)?, portal_subdomain)?;
+        fetch_all_courses_pages(subscribed_url, &mut purchased, cancel, &mut fetcher).await?;
+        let enrollments_url = validate_same_portal_url(
+            &subscription_course_enrollments_url(portal_subdomain)?,
+            portal_subdomain,
+        )?;
+        fetch_all_courses_pages(enrollments_url, &mut enrollments, cancel, &mut fetcher).await
+    }
+    .await;
+    check_cancel(cancel)?;
+    purchased.append(enrollments);
+    let invalid_courses = purchased.invalid;
+    let courses = purchased.finalize();
+    let authoritative = matches!(list_result, Ok(true)) && invalid_courses == 0;
+    let saved = persist_synced_courses(db, &account.id, &courses, authoritative);
+    if saved.is_ok() && (list_result.is_ok() || !courses.is_empty()) {
+        progress.total_courses = courses.len();
+        progress.stage = "courses_ready".into();
+        progress.message = format!("Loaded {} courses", courses.len());
+        on_progress(progress.clone());
+    }
+    list_result?;
+    saved?;
+
+    let mut failures = 0;
+    let mut first_failure = None;
+    for course in &courses {
+        check_cancel(cancel)?;
+        progress.stage = "syncing_curriculum".into();
+        progress.current_course_title = Some(course.title.clone());
+        progress.message = format!("Syncing curriculum for {}", course.title);
+        on_progress(progress.clone());
+
+        let protected = course.is_drm_flagged
+            || db.with_conn(|conn| {
+                Ok(conn.query_row(
+                    "SELECT is_drm_flagged FROM courses WHERE id = ?1 AND account_id = ?2",
+                    params![course.id, account.id],
+                    |row| row.get(0),
+                )?)
+            })?;
+        let result =
+            fetch_full_curriculum(course.id, protected, portal_subdomain, cancel, &mut fetcher)
+                .await;
+        let curriculum = match result {
+            Ok(curriculum) => curriculum,
+            Err(CurriculumFailure::Fatal(err)) => return Err(err),
+            Err(CurriculumFailure::Local(err)) => {
+                failures += 1;
+                tracing::warn!(course_id = course.id, "curriculum not updated");
+                first_failure.get_or_insert((course.id, err));
+                continue;
+            }
+        };
+        check_cancel(cancel)?;
+        progress.lectures_synced +=
+            persist_synced_curriculum(db, &account.id, course.id, &curriculum)?;
+        progress.courses_synced += 1;
+    }
+
+    if invalid_courses > 0 || failures > 0 {
+        let mut message = format!("Incomplete sync: {failures} course curricula not updated; {invalid_courses} malformed course rows.");
+        if let Some((id, reason)) = first_failure {
+            use std::fmt::Write;
+            let _ = write!(message, " First failed course: {id} ({reason}).");
+        }
+        return Err(AppError::Sync(message));
+    }
+    Ok(progress)
+}
+
+fn complete_sync(
+    db: &Database,
+    mut progress: SyncProgress,
+    mut on_progress: impl FnMut(SyncProgress),
+) -> AppResult<SyncProgress> {
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE accounts SET last_sync_at = ?1 WHERE id = ?2",
+            params![Utc::now().timestamp(), progress.account_id],
+        )?;
+        Ok(())
+    })?;
+    progress.stage = "completed".into();
+    progress.current_course_title = None;
+    progress.message = format!(
+        "Synced {} courses and {} lectures",
+        progress.courses_synced, progress.lectures_synced
+    );
+    on_progress(progress.clone());
+    Ok(progress)
+}
+
+fn check_sync_window(session: &webview::SessionWindow) -> AppResult<()> {
+    check_cancel(&session.cancel)?;
+    if session.blocked.is_cancelled() {
+        return Err(webview::session_error(
+            "The Udemy sync document navigated. Sign in again.",
+        ));
+    }
+    Ok(())
+}
+
+async fn fetch_in_sync_window(
+    session: &webview::SessionWindow,
+    url: &Url,
+) -> AppResult<WebviewFetchResponse> {
+    tokio::select! {
+        biased;
+        _ = session.blocked.cancelled() => Err(webview::session_error("The Udemy sync document navigated. Sign in again.")),
+        result = webview::fetch(&session.window, url, &session.cancel) => result,
+    }
+}
+
+async fn refresh_sync_credentials(
+    session: &webview::SessionWindow,
+    probe: &Url,
+    state: &AppState,
+    account: AccountDto,
+    original: &AccountSecrets,
+) -> AppResult<()> {
+    check_sync_window(session)?;
+    let refreshed = webview::read_cookies(&session.window, probe).await?;
+    check_sync_window(session)?;
+    let host = probe
+        .host_str()
+        .ok_or_else(|| AppError::Sync("Missing portal host.".into()))?;
+    let equivalent = |a: &[auth::CookieRecord], b: &[auth::CookieRecord]| {
+        a.len() == b.len()
+            && a.iter().zip(b).all(|(a, b)| {
+                a.name == b.name
+                    && a.value == b.value
+                    && a.path == b.path
+                    && a.secure == b.secure
+                    && a.http_only == b.http_only
+            })
+    };
+    if equivalent(
+        &webview::applicable_cookies(&original.cookies, host),
+        &refreshed,
+    ) {
+        return Ok(());
+    }
+    if !refreshed
+        .iter()
+        .any(|cookie| webview::is_session_name(&cookie.name))
+    {
+        return Err(webview::session_error(
+            "The Udemy session expired during sync. Sign in again.",
+        ));
+    }
+    let response = fetch_in_sync_window(session, probe).await?;
+    if !auth::authenticated_probe(&response) {
+        return Err(webview::session_error(
+            "The refreshed Udemy session could not be verified. Sign in again.",
+        ));
+    }
+    let cookies = webview::read_cookies(&session.window, probe).await?;
+    check_sync_window(session)?;
+    if !cookies.iter().any(|current| {
+        webview::is_session_name(&current.name)
+            && refreshed.iter().any(|prior| {
+                prior.name == current.name
+                    && prior.value == current.value
+                    && prior.path == current.path
+            })
+    }) {
+        return Err(webview::session_error(
+            "The refreshed Udemy session changed during verification. Sign in again.",
+        ));
+    }
+    auth::commit_account_cookies(
+        &state.db,
+        state.credentials.as_ref(),
+        account,
+        &AccountSecrets { cookies },
+    )
+    .map(|_| ())
 }
 
 #[tauri::command]
@@ -1165,36 +566,37 @@ pub async fn sync_account_library(
     account_id: String,
     on_progress: tauri::ipc::Channel<SyncProgress>,
 ) -> AppResult<SyncProgress> {
+    let _operation = auth::lock_account_operation(&state)?;
     let cancel = state.tokens.child_token();
-    let state_ref = state.inner();
-
-    sync_account_library_with_fetcher(
-        &state_ref.db,
-        state_ref.credentials.as_ref(),
-        &account_id,
-        cancel.clone(),
-        |progress| {
-            let _ = on_progress.send(progress);
-        },
-        |portal, secrets, url| {
-            let app = app.clone();
-            let account_id = account_id.clone();
-            let cancel = cancel.clone();
-            async move {
-                fetch_json_via_webview(
-                    &app,
-                    state_ref,
-                    &account_id,
-                    &portal,
-                    &secrets,
-                    &url,
-                    cancel,
-                )
-                .await
-            }
-        },
-    )
-    .await
+    if cancel.is_cancelled() {
+        return Err(AppError::Cancelled);
+    }
+    let (account, secrets) = load_sync_session(&state.db, state.credentials.as_ref(), &account_id)?;
+    webview::clean_stale(&app).await?;
+    let portal = validate_same_portal_url("/", &account.portal_subdomain)?;
+    let probe = auth::session_probe_url(&account.portal_subdomain)?;
+    let session = webview::open_sync(&app, portal, probe.clone(), &secrets.cookies, cancel).await?;
+    let browser = &session;
+    let emit = |progress| {
+        let _ = on_progress.send(progress);
+    };
+    let result = async {
+        let progress = sync_account_library_with_fetcher(
+            &state.db,
+            &account,
+            &browser.cancel,
+            emit,
+            |url| async move { fetch_in_sync_window(browser, &url).await },
+        )
+        .await?;
+        refresh_sync_credentials(browser, &probe, &state, account, &secrets).await?;
+        check_sync_window(browser)?;
+        Ok(progress)
+    }
+    .await;
+    let progress = session.finish(result).await?;
+    check_cancel(&state.tokens.root)?;
+    complete_sync(&state.db, progress, emit)
 }
 
 #[cfg(test)]

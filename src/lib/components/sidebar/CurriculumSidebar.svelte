@@ -97,6 +97,12 @@
 	}
 </script>
 
+{#snippet unlistedBadge()}
+	<span class="inline-flex rounded border border-[var(--border-subtle)] px-1 py-px text-[10px] text-[var(--text-secondary)]">
+		No longer listed
+	</span>
+{/snippet}
+
 <aside
 	aria-label="Course curriculum"
 	class="flex h-full min-h-0 w-[280px] shrink-0 flex-col border-r border-[var(--border-subtle)] bg-transparent"
@@ -157,6 +163,9 @@
 					<p class="truncate text-[11px] text-[var(--text-muted)]">
 						{course.instructor_name}
 					</p>
+				{/if}
+				{#if !course.is_listed}
+					{@render unlistedBadge()}
 				{/if}
 			</div>
 
@@ -296,6 +305,9 @@
 											· Pruned
 										{/if}
 									</p>
+									{#if !section.is_listed}
+										{@render unlistedBadge()}
+									{/if}
 								</div>
 							</button>
 
@@ -361,6 +373,10 @@
 														<AssetIcon class="h-2.5 w-2.5" />
 														{formatLectureDuration(lecture.duration_sec)}
 													</span>
+
+													{#if !lecture.is_listed}
+														{@render unlistedBadge()}
+													{/if}
 
 													{#if lecture.last_position_sec > 0 && !lecture.is_completed}
 														<span class="tabular-nums text-[var(--accent-primary)]">

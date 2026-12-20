@@ -1,24 +1,23 @@
 use std::collections::HashMap;
 use std::fmt;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::RwLock;
+use std::time::Duration;
 
 use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
-use tauri::webview::PageLoadEvent;
-use tauri::{Emitter, WebviewUrl, WebviewWindowBuilder};
+use tokio::sync::watch;
+use tokio::time::{interval, sleep_until, Instant};
 use url::Url;
 use uuid::Uuid;
 
+use crate::api::webview::{self, Navigation, SessionWindow};
 use crate::db::Database;
 use crate::error::{AppError, AppResult};
 use crate::state::AppState;
 
 pub const KEYRING_SERVICE_NAME: &str = "dev.lectra.app";
-pub const ACCOUNT_AUTHENTICATED_EVENT: &str = "lectra://account-authenticated";
 
-const SESSION_COOKIE_NAMES: &[&str] = &["access_token", "dj_session_id", "client_id"];
-const PORTAL_SESSION_COOKIE_NAMES: &[&str] = &["access_token", "dj_session_id"];
+const SECRET_CHUNK_UTF16: usize = 1_200;
 const BLOCKED_PORTAL_SUBDOMAINS: &[&str] = &["trk", "analytics", "events", "pixel"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -76,7 +75,6 @@ pub struct CookieRecord {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AccountSecrets {
     pub cookies: Vec<CookieRecord>,
-    pub access_token: Option<String>,
 }
 
 pub trait CredentialStore: Send + Sync + fmt::Debug {
@@ -88,8 +86,8 @@ pub trait CredentialStore: Send + Sync + fmt::Debug {
 #[derive(Debug, Default, Clone, Copy)]
 pub struct WindowsKeyringStore;
 
-fn map_keyring_error(err: keyring::Error) -> AppError {
-    AppError::Keyring(err.to_string())
+fn map_keyring_error(_: keyring::Error) -> AppError {
+    AppError::Keyring("Windows Credential Manager could not complete the operation.".into())
 }
 
 impl CredentialStore for WindowsKeyringStore {
@@ -197,35 +195,73 @@ fn extract_portal_subdomain_from_domain(raw_domain: &str) -> Option<String> {
     Some(subdomain.to_string())
 }
 
-pub fn resolve_portal_subdomain(cookies: &[CookieRecord]) -> AppResult<String> {
-    let mut fallback_www = false;
-
+pub fn resolve_portal_subdomain(
+    cookies: &[CookieRecord],
+    verified_portal: &str,
+) -> AppResult<String> {
+    let verified = validate_portal_subdomain(verified_portal)?;
+    let mut specific = None;
+    let mut parent = false;
+    let mut www = false;
     for cookie in cookies {
-        let is_session_cookie = PORTAL_SESSION_COOKIE_NAMES
-            .iter()
-            .any(|name| cookie.name.eq_ignore_ascii_case(name));
-        if !is_session_cookie || cookie.value.trim().is_empty() {
+        if !cookie.secure
+            || !webview::is_session_name(&cookie.name)
+            || cookie.value.trim().is_empty()
+        {
             continue;
         }
-
-        let Some(subdomain) = extract_portal_subdomain_from_domain(&cookie.domain) else {
+        let domain = cookie.domain.trim();
+        let domain = domain.strip_prefix('.').unwrap_or(domain);
+        let Some(tenant) = extract_portal_subdomain_from_domain(domain) else {
             continue;
         };
-
-        if subdomain == "www" {
-            fallback_www = true;
+        if domain.eq_ignore_ascii_case("udemy.com") {
+            parent = true;
+        } else if tenant == "www" {
+            www = true;
         } else {
-            return Ok(subdomain);
+            if specific.as_ref().is_some_and(|prior| prior != &tenant) {
+                return Err(webview::session_error(
+                    "Stored session cookies belong to conflicting Udemy portals. Sign in again.",
+                ));
+            }
+            specific = Some(tenant);
         }
     }
-
-    if fallback_www {
-        return Ok("www".to_string());
+    if let Some(tenant) = specific {
+        if verified != "www" && verified != tenant {
+            return Err(webview::session_error(
+                "Stored session cookies belong to another Udemy portal. Sign in again.",
+            ));
+        }
+        Ok(tenant)
+    } else if parent || (www && verified == "www") {
+        Ok(verified)
+    } else {
+        Err(webview::session_error(
+            "No applicable Udemy session cookies. Sign in again.",
+        ))
     }
+}
 
-    Err(AppError::PortalResolutionFailed(
-        "no valid non-tracking Udemy session cookie found".to_string(),
-    ))
+pub fn normalize_portal_input(raw: &str) -> AppResult<String> {
+    let input = raw.trim().to_ascii_lowercase();
+    if input.bytes().any(|byte| byte.is_ascii_whitespace()) {
+        return Err(AppError::InvalidInput(
+            "The portal cannot contain spaces.".into(),
+        ));
+    }
+    let host = input
+        .strip_prefix("https://")
+        .or_else(|| input.strip_prefix("http://"))
+        .unwrap_or(&input)
+        .trim_end_matches('/');
+    let label = if host == "udemy.com" {
+        "www"
+    } else {
+        host.strip_suffix(".udemy.com").unwrap_or(host)
+    };
+    validate_portal_subdomain(label)
 }
 
 pub fn validate_portal_subdomain(raw: &str) -> AppResult<String> {
@@ -259,13 +295,22 @@ pub fn login_url_for(account_type: AccountType, custom_subdomain: Option<&str>) 
             Url::parse("https://www.udemy.com/join/login-popup/")
                 .map_err(|err| AppError::InvalidInput(format!("invalid personal login URL: {err}")))
         }
-        AccountType::Gale => Url::parse("https://gale.udemy.com/")
-            .map_err(|err| AppError::InvalidInput(format!("invalid Gale login URL: {err}"))),
+        AccountType::Gale => {
+            if let Some(raw) = custom_subdomain {
+                if normalize_portal_input(raw)? != "gale" {
+                    return Err(AppError::InvalidInput(
+                        "Gale accounts use gale.udemy.com.".into(),
+                    ));
+                }
+            }
+            Url::parse("https://gale.udemy.com/")
+                .map_err(|_| AppError::InvalidInput("Invalid Gale login URL.".into()))
+        }
         AccountType::Business => {
             let raw = custom_subdomain.ok_or_else(|| {
                 AppError::InvalidInput("business accounts require a tenant subdomain".to_string())
             })?;
-            let tenant = validate_portal_subdomain(raw)?;
+            let tenant = normalize_portal_input(raw)?;
             Url::parse(&format!("https://{tenant}.udemy.com/")).map_err(|err| {
                 AppError::InvalidInput(format!("invalid business portal URL: {err}"))
             })
@@ -273,37 +318,14 @@ pub fn login_url_for(account_type: AccountType, custom_subdomain: Option<&str>) 
     }
 }
 
-fn is_udemy_portal_url(url: &Url) -> bool {
-    matches!(url.scheme(), "http" | "https")
-        && url
-            .host_str()
-            .and_then(extract_portal_subdomain_from_domain)
-            .is_some()
-}
-
-fn extract_authenticated_session_cookies(cookies: &[CookieRecord]) -> Option<Vec<CookieRecord>> {
-    // Only retain essential session cookies to stay well under Windows Credential Manager's
-    // 2560-byte UTF-16LE CRED_MAX_CREDENTIAL_BLOB_SIZE limit.
-    let session_cookies: Vec<CookieRecord> = cookies
-        .iter()
-        .filter(|cookie| {
-            SESSION_COOKIE_NAMES
-                .iter()
-                .any(|name| cookie.name.eq_ignore_ascii_case(name))
-                && !cookie.value.trim().is_empty()
-                && extract_portal_subdomain_from_domain(&cookie.domain).is_some()
-        })
-        .cloned()
-        .collect();
-
-    let has_access_token = session_cookies
-        .iter()
-        .any(|cookie| cookie.name.eq_ignore_ascii_case("access_token"));
-    if has_access_token {
-        Some(session_cookies)
-    } else {
-        None
+fn portal_for_url(url: &Url) -> Option<String> {
+    if !webview::secure_origin(url) {
+        return None;
     }
+    let host = url.host_str()?;
+    (host != "udemy.com")
+        .then(|| extract_portal_subdomain_from_domain(host))
+        .flatten()
 }
 
 pub fn upsert_account(db: &Database, account: &AccountDto) -> AppResult<()> {
@@ -442,38 +464,322 @@ pub fn remove_account_and_secret(
     })?;
 
     let key_to_delete = keyring_key.unwrap_or_else(|| keyring_key_for_account(account_id));
-    credentials.delete_secret(&key_to_delete)
+    if delete_account_secret(credentials, &key_to_delete).is_err() {
+        tracing::warn!("could not clean up removed account credentials");
+        return Err(credential_error(
+            "Could not remove the stored account credentials.",
+        ));
+    }
+    Ok(())
 }
 
+fn credential_error(message: &str) -> AppError {
+    AppError::Keyring(message.into())
+}
+
+#[derive(Serialize, Deserialize)]
+struct SecretParts {
+    parts: std::num::NonZeroUsize,
+}
+
+fn clean_staged(credentials: &dyn CredentialStore, key: &str, parts: usize) {
+    for index in 0..parts {
+        if credentials
+            .delete_secret(&format!("{key}:{index}"))
+            .is_err()
+        {
+            tracing::warn!("could not clean up staged account credential part");
+        }
+    }
+    if credentials.delete_secret(key).is_err() {
+        tracing::warn!("could not clean up staged account credential root");
+    }
+}
+
+fn delete_account_secret(credentials: &dyn CredentialStore, key: &str) -> AppResult<()> {
+    let stored = credentials
+        .load_secret(key)
+        .map_err(|_| credential_error("Could not read stored account credentials."))?;
+    let parts = stored
+        .as_deref()
+        .and_then(|raw| serde_json::from_str::<SecretParts>(raw).ok())
+        .map_or(0, |manifest| manifest.parts.get());
+    let mut failed = false;
+    for index in 0..parts {
+        failed |= credentials
+            .delete_secret(&format!("{key}:{index}"))
+            .is_err();
+    }
+    if failed {
+        return Err(credential_error(
+            "Could not delete stored account credential parts.",
+        ));
+    }
+    credentials
+        .delete_secret(key)
+        .map_err(|_| credential_error("Could not delete stored account credentials."))
+}
+
+#[cfg(test)]
 pub fn save_account_cookies(
     credentials: &dyn CredentialStore,
-    keyring_service_key: &str,
+    key: &str,
     cookies: Vec<CookieRecord>,
 ) -> AppResult<AccountSecrets> {
-    let access_token = cookies
-        .iter()
-        .find(|cookie| {
-            cookie.name.eq_ignore_ascii_case("access_token") && !cookie.value.trim().is_empty()
-        })
-        .map(|cookie| cookie.value.clone());
-
-    let secrets = AccountSecrets {
-        cookies,
-        access_token,
-    };
-    let serialized = serde_json::to_string(&secrets)?;
-    credentials.store_secret(keyring_service_key, &serialized)?;
+    let secrets = AccountSecrets { cookies };
+    write_account_secret(credentials, key, &secrets)?;
     Ok(secrets)
+}
+
+fn write_account_secret(
+    credentials: &dyn CredentialStore,
+    key: &str,
+    secrets: &AccountSecrets,
+) -> AppResult<()> {
+    let serialized = serde_json::to_string(secrets)
+        .map_err(|_| credential_error("Could not serialize account credentials."))?;
+    let mut parts = 0;
+    let result = (|| {
+        let mut start = 0;
+        let mut units = 0;
+        for (offset, character) in serialized.char_indices() {
+            let width = character.len_utf16();
+            if units + width > SECRET_CHUNK_UTF16 {
+                let part_key = format!("{key}:{parts}");
+                parts += 1; // Include a possibly partially written entry in compensation.
+                credentials.store_secret(&part_key, &serialized[start..offset])?;
+                start = offset;
+                units = 0;
+            }
+            units += width;
+        }
+        if parts == 0 {
+            credentials.store_secret(key, &serialized)?;
+        } else {
+            let part_key = format!("{key}:{parts}");
+            parts += 1;
+            credentials.store_secret(&part_key, &serialized[start..])?;
+            let manifest = SecretParts {
+                parts: std::num::NonZeroUsize::new(parts)
+                    .ok_or_else(|| credential_error("Missing credential parts."))?,
+            };
+            credentials.store_secret(key, &serde_json::to_string(&manifest)?)?;
+        }
+        Ok::<_, AppError>(())
+    })();
+    result.map_err(|_| {
+        clean_staged(credentials, key, parts);
+        credential_error("Could not write account credentials.")
+    })
 }
 
 pub fn load_account_secrets(
     credentials: &dyn CredentialStore,
-    keyring_service_key: &str,
+    key: &str,
 ) -> AppResult<Option<AccountSecrets>> {
-    let Some(raw) = credentials.load_secret(keyring_service_key)? else {
+    let Some(mut raw) = credentials
+        .load_secret(key)
+        .map_err(|_| credential_error("Could not read account credentials."))?
+    else {
         return Ok(None);
     };
-    Ok(Some(serde_json::from_str(&raw)?))
+    if let Ok(manifest) = serde_json::from_str::<SecretParts>(&raw) {
+        raw.clear();
+        for index in 0..manifest.parts.get() {
+            let part = credentials
+                .load_secret(&format!("{key}:{index}"))
+                .map_err(|_| credential_error("Could not read account credential parts."))?
+                .ok_or_else(|| credential_error("An account credential part is missing."))?;
+            raw.push_str(&part);
+        }
+    }
+    serde_json::from_str(&raw)
+        .map(Some)
+        .map_err(|_| credential_error("Invalid stored account credentials."))
+}
+
+pub(crate) fn commit_account_cookies(
+    db: &Database,
+    credentials: &dyn CredentialStore,
+    mut account: AccountDto,
+    secrets: &AccountSecrets,
+) -> AppResult<AccountDto> {
+    let new_key = format!(
+        "{}:{}",
+        keyring_key_for_account(&account.id),
+        Uuid::new_v4()
+    );
+    write_account_secret(credentials, &new_key, secrets)?;
+    let old_key = std::mem::replace(&mut account.keyring_service_key, new_key);
+    if let Err(err) = upsert_account(db, &account) {
+        if delete_account_secret(credentials, &account.keyring_service_key).is_err() {
+            tracing::warn!("could not roll back staged account credentials");
+        }
+        return Err(err);
+    }
+    if !old_key.is_empty() && delete_account_secret(credentials, &old_key).is_err() {
+        tracing::warn!("could not clean up replaced account credentials");
+    }
+    Ok(account)
+}
+
+type SessionEvidence = Vec<(String, String, Option<String>)>;
+
+#[derive(Default)]
+struct LoginProbe {
+    attempted: Option<(u64, SessionEvidence)>,
+}
+
+impl LoginProbe {
+    fn needs_probe(&mut self, generation: u64, cookies: &[CookieRecord]) -> bool {
+        let Some(evidence) = session_evidence(cookies) else {
+            self.attempted = None;
+            return false;
+        };
+        let candidate = (generation, evidence);
+        if self.attempted.as_ref() == Some(&candidate) {
+            return false;
+        }
+        self.attempted = Some(candidate);
+        true
+    }
+
+    fn confirms(&self, generation: u64, cookies: &[CookieRecord]) -> bool {
+        self.attempted.as_ref().is_some_and(|(observed, evidence)| {
+            *observed == generation
+                && cookies.iter().any(|cookie| {
+                    webview::is_session_name(&cookie.name)
+                        && evidence.iter().any(|(name, value, path)| {
+                            name == &cookie.name && value == &cookie.value && path == &cookie.path
+                        })
+                })
+        })
+    }
+}
+
+fn session_evidence(cookies: &[CookieRecord]) -> Option<SessionEvidence> {
+    if !cookies
+        .iter()
+        .any(|cookie| webview::is_session_name(&cookie.name))
+    {
+        return None;
+    }
+    Some(
+        cookies
+            .iter()
+            .filter(|cookie| {
+                webview::is_session_name(&cookie.name)
+                    || cookie.name.eq_ignore_ascii_case("cf_clearance")
+            })
+            .map(|cookie| {
+                (
+                    cookie.name.clone(),
+                    cookie.value.clone(),
+                    cookie.path.clone(),
+                )
+            })
+            .collect(),
+    )
+}
+
+pub(crate) fn session_probe_url(portal: &str) -> AppResult<Url> {
+    let portal = validate_portal_subdomain(portal)?;
+    let mut url = Url::parse(&format!(
+        "https://{portal}.udemy.com/api-2.0/users/me/subscribed-courses/"
+    ))
+    .map_err(|_| AppError::InvalidInput("Invalid authentication probe URL.".into()))?;
+    url.query_pairs_mut()
+        .append_pair("page_size", "1")
+        .append_pair("fields[course]", "id");
+    Ok(url)
+}
+
+pub(crate) fn authenticated_probe(response: &crate::api::WebviewFetchResponse) -> bool {
+    #[derive(Deserialize)]
+    struct ProbeEnvelope {
+        #[serde(rename = "results")]
+        _results: Vec<serde::de::IgnoredAny>,
+    }
+    response.status == 200 && serde_json::from_str::<ProbeEnvelope>(&response.body).is_ok()
+}
+
+async fn observe_login(
+    session: &SessionWindow,
+    mut navigation: watch::Receiver<Navigation>,
+    expected_portal: &str,
+    start_url: Url,
+) -> AppResult<AccountSecrets> {
+    let window = &session.window;
+    let cancel = &session.cancel;
+    let blank_deadline = Instant::now() + Duration::from_secs(30);
+    let mut nonblank = false;
+    let mut ticker = interval(Duration::from_millis(750));
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    window.navigate(start_url).map_err(|_| {
+        AppError::Windowing("Could not start the sign-in window. Try again.".into())
+    })?;
+    let mut probes = LoginProbe::default();
+    loop {
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(AppError::Cancelled),
+            _ = sleep_until(blank_deadline), if !nonblank => {
+                return Err(AppError::Windowing("The sign-in window did not load. Close it and try again.".into()));
+            }
+            changed = navigation.changed() => changed.map_err(|_| AppError::Windowing("The sign-in window stopped responding.".into()))?,
+            _ = ticker.tick() => {},
+        }
+        let observed = navigation.borrow_and_update().clone();
+        let current = window.url().map_err(|_| {
+            AppError::Windowing("Could not read the sign-in window location.".into())
+        })?;
+        nonblank |= current.as_str() != "about:blank";
+        if !observed.finished
+            || observed
+                .url
+                .as_ref()
+                .is_none_or(|url| url.origin() != current.origin())
+        {
+            continue;
+        }
+        let Some(portal) = portal_for_url(&current) else {
+            continue;
+        };
+        if portal != expected_portal {
+            continue;
+        }
+
+        let still_current = || {
+            navigation.borrow().generation == observed.generation
+                && window.url().ok().as_ref() == Some(&current)
+        };
+        let probe_url = session_probe_url(&portal)?;
+        let cookies = webview::read_cookies(window, &probe_url).await;
+        if !still_current() {
+            continue;
+        }
+        if !probes.needs_probe(observed.generation, &cookies?) {
+            continue;
+        }
+        let response = webview::fetch(window, &probe_url, cancel).await;
+        if !still_current() {
+            probes.attempted = None;
+            continue;
+        }
+        match response {
+            Ok(response) if authenticated_probe(&response) => {}
+            Ok(_) | Err(AppError::SessionOrCloudflareChallenge(_)) => continue,
+            Err(err) => return Err(err),
+        }
+        let refreshed = webview::read_cookies(window, &probe_url).await;
+        if !still_current() {
+            continue;
+        }
+        let cookies = refreshed?;
+        if probes.confirms(observed.generation, &cookies) {
+            return Ok(AccountSecrets { cookies });
+        }
+    }
 }
 
 #[tauri::command]
@@ -483,185 +789,81 @@ pub async fn open_login_webview(
     label: String,
     account_type: AccountType,
     portal_subdomain: Option<String>,
+    account_id: Option<String>,
 ) -> AppResult<AccountDto> {
-    let trimmed_label = label.trim();
-    if trimmed_label.is_empty() {
-        return Err(AppError::InvalidInput(
-            "account label cannot be empty".to_string(),
-        ));
-    }
-
-    let login_url = login_url_for(account_type, portal_subdomain.as_deref())?;
-    let initial_subdomain = login_url
-        .host_str()
-        .and_then(extract_portal_subdomain_from_domain)
-        .unwrap_or_else(|| "www".to_string());
-
-    let id = Uuid::new_v4().to_string();
-    let keyring_service_key = keyring_key_for_account(&id);
-    let account = AccountDto {
-        id: id.clone(),
-        label: trimmed_label.to_string(),
-        account_type,
-        portal_subdomain: initial_subdomain,
-        keyring_service_key,
-        last_sync_at: None,
+    let _operation = lock_account_operation(&state)?;
+    let (account, login_url) = if let Some(id) = account_id {
+        let account = get_account_from_db(&state.db, &id)?
+            .ok_or_else(|| AppError::NotFound("Account not found.".into()))?;
+        let login_url = login_url_for(account.account_type, Some(&account.portal_subdomain))?;
+        (account, login_url)
+    } else {
+        let label = label.trim();
+        if label.is_empty() {
+            return Err(AppError::InvalidInput(
+                "Account label cannot be empty.".into(),
+            ));
+        }
+        let login_url = login_url_for(account_type, portal_subdomain.as_deref())?;
+        let portal_subdomain = portal_for_url(&login_url)
+            .ok_or_else(|| AppError::InvalidInput("Invalid sign-in portal.".into()))?;
+        (
+            AccountDto {
+                id: Uuid::new_v4().to_string(),
+                label: label.into(),
+                account_type,
+                portal_subdomain,
+                keyring_service_key: String::new(),
+                last_sync_at: None,
+            },
+            login_url,
+        )
     };
-
-    upsert_account(&state.db, &account)?;
-
-    let window_label = format!("login-{id}");
-    let app_handle = app.clone();
-    let db = state.db.clone();
-    let credentials = Arc::clone(&state.credentials);
-    let captured = Arc::new(AtomicBool::new(false));
-    let account_for_hook = account.clone();
-
-    let build_result =
-        WebviewWindowBuilder::new(&app, &window_label, WebviewUrl::External(login_url))
-            .title(format!("Sign in to Udemy — {}", account.label))
-            .inner_size(1024.0, 760.0)
-            .resizable(true)
-            .center()
-            // Isolate each login webview so adding a second Udemy account never reuses an
-            // existing WebView2 browser session cookie jar.
-            .incognito(true)
-            .on_page_load(move |window, payload| {
-                tracing::debug!(
-                    account_id = %account_for_hook.id,
-                    event = ?payload.event(),
-                    host = payload.url().host_str().unwrap_or_default(),
-                    "login webview page load"
-                );
-                if payload.event() != PageLoadEvent::Finished {
-                    return;
-                }
-                if captured.load(Ordering::Acquire) {
-                    return;
-                }
-
-                let page_url = payload.url();
-                if !is_udemy_portal_url(page_url) {
-                    return;
-                }
-
-                let window = window.clone();
-                let page_url = page_url.clone();
-                let account_for_hook = account_for_hook.clone();
-                let app_handle = app_handle.clone();
-                let db = db.clone();
-                let credentials = Arc::clone(&credentials);
-                let captured = Arc::clone(&captured);
-
-                // WebView2 cookie reads wait for a COM completion callback. Return from
-                // the page-load handler before waiting so the UI thread can dispatch it.
-                drop(tauri::async_runtime::spawn_blocking(move || {
-                    if captured.load(Ordering::Acquire) {
-                        return;
-                    }
-                    let raw_cookies = match window.cookies_for_url(page_url.clone()) {
-                        Ok(cookies) => cookies,
-                        Err(err) => {
-                            tracing::warn!(
-                                account_id = %account_for_hook.id,
-                                error = %err,
-                                "failed to read cookies from login webview"
-                            );
-                            return;
-                        }
-                    };
-
-                    let fallback_domain = page_url.host_str().unwrap_or_default();
-                    let cookie_records: Vec<CookieRecord> = raw_cookies
-                        .into_iter()
-                        .map(|cookie| CookieRecord {
-                            name: cookie.name().to_string(),
-                            value: cookie.value().to_string(),
-                            domain: cookie
-                                .domain()
-                                .map(str::to_string)
-                                .unwrap_or_else(|| fallback_domain.to_string()),
-                            path: cookie.path().map(str::to_string),
-                            secure: cookie.secure().unwrap_or(false),
-                            http_only: cookie.http_only().unwrap_or(false),
-                        })
-                        .collect();
-
-                    let Some(session_cookies) =
-                        extract_authenticated_session_cookies(&cookie_records)
-                    else {
-                        return;
-                    };
-
-                    let resolved_subdomain = match resolve_portal_subdomain(&session_cookies) {
-                        Ok(subdomain) => subdomain,
-                        Err(err) => {
-                            tracing::warn!(
-                                account_id = %account_for_hook.id,
-                                error = %err,
-                                "failed to resolve portal subdomain from captured session cookies"
-                            );
-                            return;
-                        }
-                    };
-
-                    if captured.swap(true, Ordering::AcqRel) {
-                        return;
-                    }
-
-                    let mut updated_account = account_for_hook.clone();
-                    updated_account.portal_subdomain = resolved_subdomain;
-
-                    if let Err(err) = save_account_cookies(
-                        credentials.as_ref(),
-                        &updated_account.keyring_service_key,
-                        session_cookies,
-                    ) {
-                        captured.store(false, Ordering::Release);
-                        tracing::error!(
-                            account_id = %updated_account.id,
-                            error = %err,
-                            "failed to persist captured session cookies"
-                        );
-                        return;
-                    }
-
-                    if let Err(err) = upsert_account(&db, &updated_account) {
-                        captured.store(false, Ordering::Release);
-                        tracing::error!(
-                            account_id = %updated_account.id,
-                            error = %err,
-                            "failed to update account metadata after authentication"
-                        );
-                        return;
-                    }
-
-                    if let Err(err) = app_handle.emit(ACCOUNT_AUTHENTICATED_EVENT, &updated_account)
-                    {
-                        tracing::warn!(
-                            account_id = %updated_account.id,
-                            error = %err,
-                            "failed to emit account-authenticated event"
-                        );
-                    }
-
-                    if let Err(err) = window.close() {
-                        tracing::warn!(
-                            account_id = %updated_account.id,
-                            error = %err,
-                            "failed to close login webview after authentication"
-                        );
-                    }
-                }));
-            })
-            .build();
-
-    if let Err(err) = build_result {
-        let _ = remove_account_and_secret(&state.db, state.credentials.as_ref(), &account.id);
-        return Err(AppError::Windowing(err.to_string()));
+    let cancel = state.tokens.child_token();
+    webview::clean_stale(&app).await?;
+    if cancel.is_cancelled() {
+        return Err(AppError::Cancelled);
     }
-
-    Ok(account)
+    let profile = Uuid::new_v4();
+    let window_label = format!("{}{profile}", webview::LOGIN_PREFIX);
+    let builder = webview::temporary_builder(&app, &window_label, profile)?
+        .title("Sign in to Udemy")
+        .inner_size(1024.0, 760.0)
+        .center()
+        .focused(true)
+        .on_navigation(|url| matches!(url.scheme(), "https") || url.as_str() == "about:blank");
+    let (builder, navigation) = webview::observe(builder);
+    let window = match builder.build() {
+        Ok(window) => window,
+        Err(_) => {
+            webview::remove_profile(&app, profile).await;
+            return Err(AppError::Windowing(
+                "Could not open the sign-in window. Try again.".into(),
+            ));
+        }
+    };
+    let session = SessionWindow::new(window, cancel, profile);
+    let observed = tokio::select! {
+        biased;
+        _ = session.cancel.cancelled() => Err(AppError::Cancelled),
+        _ = tokio::time::sleep(Duration::from_secs(600)) => Err(AppError::Windowing("Sign-in timed out. Try again.".into())),
+        result = observe_login(&session, navigation, &account.portal_subdomain, login_url) => result,
+    };
+    let result = match observed {
+        Ok(secrets) if !session.cancel.is_cancelled() => {
+            commit_account_cookies(&state.db, state.credentials.as_ref(), account, &secrets)
+        }
+        Ok(_) => Err(AppError::Cancelled),
+        Err(err) => Err(err),
+    };
+    match result {
+        Ok(account) => {
+            // Teardown cannot turn a durable sign-in into a failed sign-in retry.
+            let _ = session.finish(Ok(())).await;
+            Ok(account)
+        }
+        Err(err) => session.finish(Err(err)).await,
+    }
 }
 
 #[tauri::command]
@@ -669,8 +871,21 @@ pub fn list_accounts(state: tauri::State<'_, AppState>) -> AppResult<Vec<Account
     list_accounts_from_db(&state.db)
 }
 
+pub(crate) fn lock_account_operation(
+    state: &AppState,
+) -> AppResult<tokio::sync::MutexGuard<'_, ()>> {
+    state
+        .account_operation
+        .try_lock()
+        .map_err(|_| AppError::InvalidInput("An account operation is already in progress.".into()))
+}
+
 #[tauri::command]
-pub fn remove_account(state: tauri::State<'_, AppState>, account_id: String) -> AppResult<()> {
+pub async fn remove_account(
+    state: tauri::State<'_, AppState>,
+    account_id: String,
+) -> AppResult<()> {
+    let _operation = lock_account_operation(&state)?;
     remove_account_and_secret(&state.db, state.credentials.as_ref(), &account_id)
 }
 
@@ -780,7 +995,6 @@ mod tests {
         ];
 
         let saved = save_account_cookies(&store, &key, cookies.clone()).unwrap();
-        assert_eq!(saved.access_token.as_deref(), Some("tok_live_123"));
         assert_eq!(saved.cookies, cookies);
 
         let loaded = load_account_secrets(&store, &key).unwrap().unwrap();
@@ -796,22 +1010,59 @@ mod tests {
     }
 
     #[test]
-    fn extract_authenticated_session_requires_access_token_and_filters_to_session_cookies() {
-        let unauthenticated = vec![
-            sample_cookie("client_id", "cid_only", ".udemy.com"),
-            sample_cookie("ud_cache_language", "en", ".udemy.com"),
+    fn dj_cookie_requires_a_successful_probe_and_parent_cookie_seeds_on_the_portal() {
+        let input = [
+            sample_cookie("dj_session_id", "dj", ".udemy.com"),
+            sample_cookie("access_token", "unrelated", "other.udemy.com"),
+            sample_cookie("client_id", "cid", "gale.udemy.com"),
         ];
-        assert!(extract_authenticated_session_cookies(&unauthenticated).is_none());
+        let cookies = webview::applicable_cookies(&input, "gale.udemy.com");
+        assert!(session_evidence(&cookies).is_some());
+        let mut response = crate::api::WebviewFetchResponse {
+            request_id: "probe".into(),
+            status: 403,
+            body: r#"{"results":[]}"#.into(),
+        };
+        assert!(!authenticated_probe(&response));
+        response.status = 200;
+        assert!(authenticated_probe(&response));
+        response.body = r#"{"detail":"anonymous"}"#.into();
+        assert!(!authenticated_probe(&response));
+        let mut native = Vec::new();
+        webview::seed_cookies("gale.udemy.com", &input, |cookie| {
+            native.push(cookie);
+            Ok(())
+        })
+        .unwrap();
+        let dj = native
+            .iter()
+            .find(|cookie| cookie.name() == "dj_session_id")
+            .unwrap();
+        assert_eq!(dj.domain(), Some("gale.udemy.com"));
+        assert_eq!(dj.path(), Some("/"));
+        assert_eq!(dj.secure(), Some(true));
+        assert_eq!(dj.http_only(), Some(true));
+        assert_eq!(native.len(), 2);
+    }
 
-        let authenticated = vec![
-            sample_cookie("client_id", "cid_1", ".udemy.com"),
-            sample_cookie("dj_session_id", "dj_2", ".udemy.com"),
-            sample_cookie("access_token", "tok_3", ".udemy.com"),
-            sample_cookie("_ga", "GA1.2.999", ".udemy.com"),
-        ];
-        let extracted = extract_authenticated_session_cookies(&authenticated).unwrap();
-        let names: Vec<&str> = extracted.iter().map(|c| c.name.as_str()).collect();
-        assert_eq!(names, vec!["client_id", "dj_session_id", "access_token"]);
+    #[test]
+    fn login_probes_cookie_arrival_once_per_candidate_and_rejects_stale_evidence() {
+        let mut probes = LoginProbe::default();
+        let dj = sample_cookie("dj_session_id", "first", ".udemy.com");
+        let same = std::slice::from_ref(&dj);
+        assert!(!probes.needs_probe(1, &[]));
+        assert!(probes.needs_probe(1, same));
+        assert!(!probes.needs_probe(1, same));
+        assert!(probes.confirms(1, same));
+        assert!(!probes.confirms(2, same));
+        assert!(probes.needs_probe(2, same));
+        let fresh = [sample_cookie("dj_session_id", "rotated", ".udemy.com")];
+        assert!(!probes.confirms(2, &fresh));
+        assert!(probes.needs_probe(2, &fresh));
+        assert!(probes.confirms(2, &fresh));
+        assert!(!probes.needs_probe(2, &fresh));
+        assert!(!probes.needs_probe(2, &[]));
+        assert!(probes.needs_probe(3, same));
     }
 
     #[test]
@@ -907,9 +1158,9 @@ mod tests {
             load_account_secrets(state.credentials.as_ref(), &acc_b.keyring_service_key)
                 .unwrap()
                 .unwrap()
-                .access_token
-                .as_deref(),
-            Some("tok-b")
+                .cookies[0]
+                .value,
+            "tok-b"
         );
 
         state
@@ -931,125 +1182,153 @@ mod tests {
     }
 
     #[test]
-    fn resolve_portal_subdomain_handles_www_and_bare_udemy_domains() {
+    fn portal_input_and_cookie_scope_are_strict() {
+        for (raw, expected) in [
+            ("www", "www"),
+            ("udemy.com", "www"),
+            (" HTTPS://Acme-Corp.udemy.com/// ", "acme-corp"),
+            ("gale.udemy.com/", "gale"),
+        ] {
+            assert_eq!(normalize_portal_input(raw).unwrap(), expected);
+        }
+        for invalid in [
+            "",
+            "//www.udemy.com",
+            "https:// www.udemy.com",
+            "acme .udemy.com",
+            "https://user@www.udemy.com",
+            "www.udemy.com:443",
+            "www.udemy.com.udemy.com",
+            "a.b.udemy.com",
+            "other.example",
+            "analytics.udemy.com",
+            "www?x",
+            "www#x",
+        ] {
+            assert!(normalize_portal_input(invalid).is_err(), "{invalid}");
+        }
+        assert!(normalize_portal_input(&"a".repeat(64)).is_err());
+        assert!(login_url_for(AccountType::Gale, Some("other")).is_err());
+        let parent = sample_cookie("dj_session_id", "dj", ".udemy.com");
+        for tenant in ["www", "gale", "acme"] {
+            assert_eq!(
+                resolve_portal_subdomain(std::slice::from_ref(&parent), tenant).unwrap(),
+                tenant
+            );
+        }
+        let tenant = sample_cookie("access_token", "tok", "acme.udemy.com");
+        let other = sample_cookie("access_token", "tok", "other.udemy.com");
+        let tracking = sample_cookie("access_token", "tok", "trk.udemy.com");
+        let client = sample_cookie("client_id", "tok", "acme.udemy.com");
         assert_eq!(
-            resolve_portal_subdomain(&[sample_cookie("access_token", "tok", "www.udemy.com")])
-                .unwrap(),
-            "www"
+            resolve_portal_subdomain(&[parent, tenant.clone(), tracking.clone()], "www").unwrap(),
+            "acme"
         );
-        assert_eq!(
-            resolve_portal_subdomain(&[sample_cookie("access_token", "tok", ".www.udemy.com")])
-                .unwrap(),
-            "www"
-        );
-        assert_eq!(
-            resolve_portal_subdomain(&[sample_cookie("access_token", "tok", ".udemy.com")])
-                .unwrap(),
-            "www"
-        );
-        assert_eq!(
-            resolve_portal_subdomain(&[sample_cookie("DJ_SESSION_ID", "dj", "UDEMY.COM")]).unwrap(),
-            "www"
-        );
+        assert!(resolve_portal_subdomain(&[tenant.clone(), other], "www").is_err());
+        assert!(resolve_portal_subdomain(&[tenant], "gale").is_err());
+        assert!(resolve_portal_subdomain(&[tracking, client], "acme").is_err());
+    }
+
+    #[derive(Debug, Default)]
+    struct FaultStore {
+        inner: InMemoryCredentialStore,
+        fail_manifest: std::sync::atomic::AtomicBool,
+    }
+
+    impl CredentialStore for FaultStore {
+        fn store_secret(&self, key: &str, value: &str) -> AppResult<()> {
+            if self
+                .fail_manifest
+                .load(std::sync::atomic::Ordering::Relaxed)
+                && serde_json::from_str::<SecretParts>(value).is_ok()
+            {
+                return Err(AppError::Keyring("fixture failure".into()));
+            }
+            assert!(value.encode_utf16().count() <= SECRET_CHUNK_UTF16);
+            self.inner.store_secret(key, value)
+        }
+
+        fn load_secret(&self, key: &str) -> AppResult<Option<String>> {
+            self.inner.load_secret(key)
+        }
+
+        fn delete_secret(&self, key: &str) -> AppResult<()> {
+            self.inner.delete_secret(key)
+        }
     }
 
     #[test]
-    fn resolve_portal_subdomain_prefers_enterprise_tenant_over_wildcard_domain() {
-        let wildcard_first = vec![
-            sample_cookie("access_token", "tok_sso", ".udemy.com"),
-            sample_cookie("dj_session_id", "dj_sso", "acme-corp.udemy.com"),
-        ];
+    fn multipart_reconnect_is_atomic_and_preserves_identity() {
+        use std::sync::atomic::Ordering;
+        let db = Database::open_in_memory().unwrap();
+        let credentials = FaultStore::default();
+        let legacy = AccountDto {
+            id: "legacy".into(),
+            label: "Existing account".into(),
+            account_type: AccountType::Gale,
+            portal_subdomain: "gale".into(),
+            last_sync_at: Some(42),
+            keyring_service_key: "account:legacy".into(),
+        };
+        credentials
+            .store_secret(
+                &legacy.keyring_service_key,
+                r#"{"cookies":[],"access_token":"old"}"#,
+            )
+            .unwrap();
+        upsert_account(&db, &legacy).unwrap();
+        let secrets = AccountSecrets {
+            cookies: vec![sample_cookie(
+                "access_token",
+                &"🦀é".repeat(1300),
+                ".udemy.com",
+            )],
+        };
+        credentials.fail_manifest.store(true, Ordering::Relaxed);
+        assert!(commit_account_cookies(&db, &credentials, legacy.clone(), &secrets).is_err());
+        credentials.fail_manifest.store(false, Ordering::Relaxed);
+        db.with_conn(|conn| {
+            conn.execute_batch("CREATE TRIGGER reject_account BEFORE INSERT ON accounts BEGIN SELECT RAISE(ABORT, 'fixture'); END;")?;
+            Ok(())
+        }).unwrap();
+        assert!(commit_account_cookies(&db, &credentials, legacy.clone(), &secrets).is_err());
+        assert_eq!(credentials.inner.entries.read().unwrap().len(), 1);
         assert_eq!(
-            resolve_portal_subdomain(&wildcard_first).unwrap(),
-            "acme-corp"
+            get_account_from_db(&db, &legacy.id).unwrap(),
+            Some(legacy.clone())
         );
-
-        let tenant_first = vec![
-            sample_cookie("DJ_SESSION_ID", "dj_sso", ".ACME-CORP.UDEMY.COM"),
-            sample_cookie("access_token", "tok_sso", "www.udemy.com"),
-        ];
+        assert!(
+            load_account_secrets(&credentials, &legacy.keyring_service_key)
+                .unwrap()
+                .is_some()
+        );
+        db.with_conn(|conn| {
+            conn.execute_batch("DROP TRIGGER reject_account;")?;
+            Ok(())
+        })
+        .unwrap();
+        let saved = commit_account_cookies(&db, &credentials, legacy.clone(), &secrets).unwrap();
+        assert_eq!(saved.id, legacy.id);
+        assert_eq!(saved.last_sync_at, legacy.last_sync_at);
+        assert_eq!(saved.label, legacy.label);
+        assert_eq!(saved.portal_subdomain, legacy.portal_subdomain);
+        assert_eq!(saved.account_type, legacy.account_type);
         assert_eq!(
-            resolve_portal_subdomain(&tenant_first).unwrap(),
-            "acme-corp"
+            load_account_secrets(&credentials, &saved.keyring_service_key).unwrap(),
+            Some(secrets)
         );
-    }
-
-    #[test]
-    fn resolve_portal_subdomain_resolves_gale_public_library() {
-        let gale_only = vec![sample_cookie("access_token", "tok_gale", "gale.udemy.com")];
-        assert_eq!(resolve_portal_subdomain(&gale_only).unwrap(), "gale");
-
-        let gale_with_wildcard = vec![
-            sample_cookie("access_token", "tok_gale", ".udemy.com"),
-            sample_cookie("dj_session_id", "dj_gale", ".gale.udemy.com"),
-        ];
-        assert_eq!(
-            resolve_portal_subdomain(&gale_with_wildcard).unwrap(),
-            "gale"
-        );
-    }
-
-    #[test]
-    fn resolve_portal_subdomain_ignores_trk_and_telemetry_cookies_and_falls_back_or_errors() {
-        let with_valid_fallback = vec![
-            sample_cookie("access_token", "trk_tok", "trk.udemy.com"),
-            sample_cookie("dj_session_id", "sub_trk_dj", "sub.trk.udemy.com"),
-            sample_cookie("access_token", "analytics_tok", "analytics.udemy.com"),
-            sample_cookie("dj_session_id", "events_dj", "events.udemy.com"),
-            sample_cookie("access_token", "pixel_tok", "pixel.udemy.com"),
-            sample_cookie("access_token", "real_tok", ".udemy.com"),
-        ];
-        assert_eq!(
-            resolve_portal_subdomain(&with_valid_fallback).unwrap(),
-            "www"
-        );
-
-        let with_tenant_fallback = vec![
-            sample_cookie("access_token", "trk_tok", ".trk.udemy.com"),
-            sample_cookie("dj_session_id", "sub_trk_dj", "edge.trk.udemy.com"),
-            sample_cookie("dj_session_id", "tenant_dj", "acme-corp.udemy.com"),
-        ];
-        assert_eq!(
-            resolve_portal_subdomain(&with_tenant_fallback).unwrap(),
-            "acme-corp"
-        );
-
-        let only_invalid_or_tracking = vec![
-            sample_cookie("access_token", "trk_tok", "trk.udemy.com"),
-            sample_cookie("dj_session_id", "sub_trk_dj", "sub.trk.udemy.com"),
-            sample_cookie("access_token", "analytics_tok", "analytics.udemy.com"),
-            sample_cookie("dj_session_id", "events_dj", "events.udemy.com"),
-            sample_cookie("access_token", "pixel_tok", "pixel.udemy.com"),
-            sample_cookie("access_token", "foreign_tok", "eviludemy.com"),
-            sample_cookie("access_token", "foreign_tok2", "udemy.com.evil.com"),
-            sample_cookie("access_token", "multi_label", "a.b.udemy.com"),
-            sample_cookie("access_token", "bad_label", "-acme.udemy.com"),
-            sample_cookie("access_token", "   ", "acme-corp.udemy.com"),
-            sample_cookie("client_id", "cid_only", "acme-corp.udemy.com"),
-            sample_cookie("_ga", "GA1.2.3", "gale.udemy.com"),
-        ];
-        let err = resolve_portal_subdomain(&only_invalid_or_tracking).unwrap_err();
-        assert_eq!(err.code(), "PORTAL_RESOLUTION_FAILED");
-
-        let empty_err = resolve_portal_subdomain(&[]).unwrap_err();
-        assert_eq!(empty_err.code(), "PORTAL_RESOLUTION_FAILED");
-    }
-
-    #[test]
-    fn extract_authenticated_session_ignores_tracking_domain_tokens() {
-        let trk_only = vec![
-            sample_cookie("access_token", "trk_tok", "trk.udemy.com"),
-            sample_cookie("dj_session_id", "sub_trk_dj", "sub.trk.udemy.com"),
-        ];
-        assert!(extract_authenticated_session_cookies(&trk_only).is_none());
-
-        let mixed = vec![
-            sample_cookie("access_token", "trk_tok", "trk.udemy.com"),
-            sample_cookie("access_token", "real_tok", ".udemy.com"),
-            sample_cookie("dj_session_id", "tenant_dj", "acme-corp.udemy.com"),
-        ];
-        let extracted = extract_authenticated_session_cookies(&mixed).unwrap();
-        assert_eq!(extracted.len(), 2);
-        assert_eq!(resolve_portal_subdomain(&extracted).unwrap(), "acme-corp");
+        assert!(credentials
+            .load_secret(&legacy.keyring_service_key)
+            .unwrap()
+            .is_none());
+        credentials
+            .delete_secret(&format!("{}:1", saved.keyring_service_key))
+            .unwrap();
+        assert!(matches!(
+            load_account_secrets(&credentials, &saved.keyring_service_key),
+            Err(AppError::Keyring(_))
+        ));
+        remove_account_and_secret(&db, &credentials, &saved.id).unwrap();
+        assert!(credentials.inner.entries.read().unwrap().is_empty());
     }
 }

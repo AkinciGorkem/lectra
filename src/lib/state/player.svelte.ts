@@ -126,6 +126,8 @@ export class PlayerStore {
 			this.resetTickThrottle();
 			return dto;
 		} catch (err: unknown) {
+			this.mounted = null;
+			this.isPlaying = false;
 			this.errorMessage = formatAppError(err);
 			return null;
 		} finally {

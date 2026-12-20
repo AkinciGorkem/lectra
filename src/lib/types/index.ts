@@ -335,6 +335,7 @@ export interface CourseSummaryDto {
 	completed_lectures: number;
 	offline_lectures: number;
 	missing_files_count: number;
+	is_listed: boolean;
 }
 
 export interface LectureRowDto {
@@ -351,6 +352,7 @@ export interface LectureRowDto {
 	is_drm_protected: boolean;
 	offline_status: OfflineStatus;
 	local_video_path: string | null;
+	is_listed: boolean;
 }
 
 export interface SectionCurriculumDto {
@@ -360,6 +362,7 @@ export interface SectionCurriculumDto {
 	object_index: number;
 	title: string;
 	is_pruned: boolean;
+	is_listed: boolean;
 	lectures: LectureRowDto[];
 }
 

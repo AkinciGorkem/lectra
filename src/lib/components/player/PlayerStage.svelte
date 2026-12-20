@@ -394,8 +394,8 @@
 				<ShieldCheck class="h-6 w-6 text-[var(--status-warning)]" />
 				<p class="text-xs font-medium text-[var(--text-primary)]">
 					{mounted.is_drm_protected
-						? 'Protected DRM stream active in Engine A'
-						: 'Live stream active in Engine A'}
+						? 'Protected lesson opened in Engine A'
+						: 'Live lesson opened in Engine A'}
 				</p>
 			</div>
 		{:else}

@@ -27,6 +27,7 @@
 		TRAY_TOGGLE_PIP_EVENT,
 		WEBVIEW_READY_EVENT,
 		getWindowBackdropStatus,
+		resolveHandoffLecture,
 		setShortcutLock,
 		togglePipMode
 	} from '../lib/ipc';
@@ -65,7 +66,6 @@
 		primaryLang: 'EN',
 		secondaryLang: undefined
 	});
-	let prevSyncing = false;
 	let accountsReady = $state(false);
 	let analyticsRefreshTick = $state(0);
 
@@ -103,6 +103,7 @@
 
 	function findCourseBySlug(
 		courses: CourseSummaryDto[],
+		accountId: string,
 		slug: string | null
 	): CourseSummaryDto | null {
 		if (!slug) {
@@ -112,7 +113,9 @@
 		if (!normalized) {
 			return null;
 		}
-		const exact = courses.find((course) => slugifyTitle(course.title) === normalized);
+		const exact = courses.find(
+			(course) => course.account_id === accountId && slugifyTitle(course.title) === normalized
+		);
 		if (exact) {
 			return exact;
 		}
@@ -121,46 +124,90 @@
 		}
 		return (
 			courses.find((course) => {
+				if (course.account_id !== accountId) {
+					return false;
+				}
 				const candidate = slugifyTitle(course.title);
 				return candidate.includes(normalized) || normalized.includes(candidate);
 			}) ?? null
 		);
 	}
 
+	let handoffRequestId = 0;
+
 	async function openHandoffTarget(payload: HandoffEventPayload): Promise<void> {
+		const requestId = ++handoffRequestId;
+		const accountId = accountsStore.activeAccountId;
+		let selectedCourseId = libraryStore.selectedCourseId;
+		let selectedAccountId = libraryStore.selectedAccountId;
+		const isCurrent = () =>
+			requestId === handoffRequestId &&
+			accountsStore.activeAccountId === accountId &&
+			libraryStore.selectedCourseId === selectedCourseId &&
+			libraryStore.selectedAccountId === selectedAccountId;
+
 		libraryStore.setView('workspace');
 		libraryStore.setSidebarOpen(true);
 
-		const courses =
-			libraryStore.courses.length > 0
-				? libraryStore.courses
-				: await libraryStore.loadCourses(accountsStore.activeAccountId);
-		const matchedCourse = findCourseBySlug(courses, payload.course_slug);
+		let courses = libraryStore.courses;
+		if (
+			accountId !== null &&
+			libraryStore.filter.account_id === accountId &&
+			!courses.some((course) => course.account_id === accountId)
+		) {
+			courses = await libraryStore.loadCourses();
+			if (!isCurrent()) {
+				return;
+			}
+		}
+		const matchedCourse =
+			accountId === null ? null : findCourseBySlug(courses, accountId, payload.course_slug);
 
 		if (
 			matchedCourse &&
-			(libraryStore.selectedCourseId !== matchedCourse.id ||
-				libraryStore.selectedAccountId !== matchedCourse.account_id)
+			(selectedCourseId !== matchedCourse.id || selectedAccountId !== matchedCourse.account_id)
 		) {
+			selectedCourseId = matchedCourse.id;
+			selectedAccountId = matchedCourse.account_id;
 			await libraryStore.selectCourse(matchedCourse.id, matchedCourse.account_id, true);
+			if (!isCurrent()) {
+				return;
+			}
 		}
 
 		await tick();
+		if (!isCurrent()) {
+			return;
+		}
 
 		if (payload.lecture_id !== null && payload.lecture_id > 0) {
-			const mounted = await playerStore.mountLecture(payload.lecture_id, measureStageRect());
-			if (mounted) {
-				if (libraryStore.selectedCourseId !== mounted.course_id) {
-					const ownerCourse = courses.find((course) => course.id === mounted.course_id);
-					if (ownerCourse) {
-						void libraryStore.selectCourse(ownerCourse.id, ownerCourse.account_id, true);
-					}
-				}
-				toastStore.success('Opened lecture in Workspace', mounted.title);
+			const localId =
+				accountId === null
+					? null
+					: await resolveHandoffLecture(accountId, payload.lecture_id).catch(() => null);
+			if (!isCurrent()) {
 				return;
 			}
 
-			playerStore.dismissError();
+			if (localId !== null) {
+				const mounted = await playerStore.mountLecture(localId, measureStageRect());
+				if (!isCurrent()) {
+					return;
+				}
+				if (mounted) {
+					if (selectedCourseId !== mounted.course_id || selectedAccountId !== accountId) {
+						const ownerCourse = courses.find(
+							(course) => course.account_id === accountId && course.id === mounted.course_id
+						);
+						if (ownerCourse) {
+							void libraryStore.selectCourse(ownerCourse.id, ownerCourse.account_id, true);
+						}
+					}
+					toastStore.success('Opened lecture in Workspace', mounted.title);
+					return;
+				}
+				playerStore.dismissError();
+			}
 			if (matchedCourse) {
 				toastStore.info(
 					'Opened course in Workspace',
@@ -271,23 +318,8 @@
 		}
 
 		async function initializeWorkspace() {
-			try {
-				const status = await getWindowBackdropStatus();
-				if (active) {
-					backdrop = status;
-				}
-			} catch {
-				if (active) {
-					backdrop = FALLBACK_BACKDROP;
-				}
-			}
-
-			if (active) {
-				await Promise.all([accountsStore.loadAccounts(), downloadsStore.init()]);
-				if (active) {
-					accountsReady = true;
-				}
-			}
+			await accountsStore.loadAccounts();
+			if (active) accountsReady = true;
 		}
 
 		registerListener<boolean>(SHORTCUT_LOCK_CHANGED_EVENT, (locked) => {
@@ -333,6 +365,11 @@
 		});
 
 		void initializeWorkspace();
+		void downloadsStore.init();
+		void getWindowBackdropStatus().then(
+			(status) => { if (active) backdrop = status; },
+			() => { if (active) backdrop = FALLBACK_BACKDROP; }
+		);
 		void emit(WEBVIEW_READY_EVENT);
 
 		return () => {
@@ -348,26 +385,7 @@
 		if (!isTauri() || !accountsReady) {
 			return;
 		}
-		untrack(() => {
-			void libraryStore.loadCourses(accountId);
-		});
-	});
-
-	$effect(() => {
-		const isSyncing = accountsStore.syncing;
-		if (prevSyncing && !isSyncing && isTauri()) {
-			untrack(() => {
-				void libraryStore.loadCourses(accountsStore.activeAccountId);
-				if (libraryStore.selectedCourseId !== null && libraryStore.selectedAccountId !== null) {
-					void libraryStore.selectCourse(
-						libraryStore.selectedCourseId,
-						libraryStore.selectedAccountId,
-						false
-					);
-				}
-			});
-		}
-		prevSyncing = isSyncing;
+		untrack(() => libraryStore.activateAccount(accountId));
 	});
 
 	$effect(() => {
@@ -522,7 +540,9 @@
 				</div>
 			</div>
 		{:else if libraryStore.activeView === 'library'}
-			<LibraryView />
+			{#key libraryStore.filter.account_id}
+				<LibraryView />
+			{/key}
 		{:else}
 			<AnalyticsPanel refreshTick={analyticsRefreshTick} />
 		{/if}

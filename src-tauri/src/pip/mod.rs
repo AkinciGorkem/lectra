@@ -122,7 +122,7 @@ fn emit_pip_state(app: &tauri::AppHandle, enabled: bool) {
     }
 }
 
-fn ensure_pip_window(app: &tauri::AppHandle) -> AppResult<tauri::WebviewWindow> {
+async fn ensure_pip_window(app: &tauri::AppHandle) -> AppResult<tauri::WebviewWindow> {
     if let Some(existing) = app.get_webview_window(PIP_WINDOW_LABEL) {
         let _ = existing.unminimize();
         existing
@@ -179,7 +179,7 @@ pub async fn toggle_pip_mode(
         return Ok(false);
     }
 
-    let pip_win = ensure_pip_window(&app)?;
+    let pip_win = ensure_pip_window(&app).await?;
 
     if let Err(err) = pip_win.set_ignore_cursor_events(true) {
         tracing::warn!(error = %err, "failed to initialize PiP click-through mode");

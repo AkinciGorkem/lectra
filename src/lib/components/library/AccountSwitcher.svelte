@@ -15,11 +15,14 @@
 		User,
 		X
 	} from 'lucide-svelte';
-	import { accountsStore } from '../../state/accounts.svelte';
+	import { accountsStore as defaultAccounts, type AccountsStore } from '../../state/accounts.svelte';
+	import { libraryStore as defaultLibrary, type LibraryStore } from '../../state/library.svelte';
 	import type { AccountDto, AccountType } from '../../types';
 	import { focusTrap } from '../common/focusTrap';
 
 	interface AccountSwitcherProps {
+		accountsStore?: AccountsStore;
+		libraryStore?: LibraryStore;
 		onOverlayChange?: (open: boolean) => void;
 	}
 
@@ -73,14 +76,16 @@
 
 	const SYNC_STAGE_LABELS: Record<string, string> = {
 		fetching_courses: 'Fetching courses',
+		courses_ready: 'Courses loaded',
 		syncing_curriculum: 'Syncing curriculum',
 		completed: 'Sync complete'
 	};
 
-	const BLOCKED_SUBDOMAINS = new Set(['trk', 'analytics', 'events', 'pixel']);
-	const DNS_LABEL_PATTERN = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
-
-	let { onOverlayChange }: AccountSwitcherProps = $props();
+	let {
+		accountsStore = defaultAccounts,
+		libraryStore = defaultLibrary,
+		onOverlayChange
+	}: AccountSwitcherProps = $props();
 
 	let modalOpen = $state(false);
 	let submitting = $state(false);
@@ -91,8 +96,11 @@
 	let formAccountType = $state<AccountType>('personal');
 	let formPortalSubdomain = $state('');
 	let formError = $state<string | null>(null);
+	let reconnectId = $state<string | null>(null);
 
 	const activeAccount = $derived(accountsStore.activeAccount);
+	const errorAccount = $derived(accountsStore.accounts.find((account) => account.id === accountsStore.errorAccountId));
+	const progressAccount = $derived(accountsStore.accounts.find((account) => account.id === visibleProgress?.account_id));
 
 	const visibleProgress = $derived.by(() => {
 		const progress = accountsStore.syncProgress;
@@ -146,6 +154,8 @@
 	});
 
 	function openAddModal(prefill?: AccountDto | null) {
+		if (accountsStore.busy) return;
+		reconnectId = prefill?.id ?? null;
 		formError = null;
 		confirmingRemoveId = null;
 		if (prefill) {
@@ -168,46 +178,26 @@
 		setModalOpen(false);
 	}
 
-	function validateBusinessSubdomain(raw: string): string | null {
-		const candidate = raw.trim().toLowerCase();
-		if (!candidate) {
-			return 'Enter your organization subdomain (for example, acme).';
-		}
-		if (BLOCKED_SUBDOMAINS.has(candidate)) {
-			return `Subdomain "${candidate}" is reserved and cannot be used as a portal.`;
-		}
-		if (!DNS_LABEL_PATTERN.test(candidate)) {
-			return 'Subdomain may only contain letters, digits, and interior hyphens.';
-		}
-		return null;
-	}
-
 	async function handleAddAccountSubmit(event: SubmitEvent) {
 		event.preventDefault();
+		if (submitting || accountsStore.busy) return;
 		formError = null;
 
-		const trimmedLabel = formLabel.trim();
-		if (!trimmedLabel) {
+		const label = formLabel.trim();
+		if (!label) {
 			formError = 'Enter a display label for this account.';
 			return;
 		}
-
-		let subdomain: string | undefined;
-		if (formAccountType === 'business') {
-			const validationError = validateBusinessSubdomain(formPortalSubdomain);
-			if (validationError) {
-				formError = validationError;
-				return;
-			}
-			subdomain = formPortalSubdomain.trim().toLowerCase();
-		}
-
+		const accountId = reconnectId ?? undefined;
+		const portal = formAccountType === 'business' ? formPortalSubdomain.trim() : undefined;
 		submitting = true;
-		const created = await accountsStore.addAccount(trimmedLabel, formAccountType, subdomain);
+		const account = await accountsStore.addAccount(label, formAccountType, portal, accountId);
 		submitting = false;
-
-		if (created) {
+		if (account) {
+			if (!accountId) libraryStore.setView('library');
 			setModalOpen(false);
+			progressDismissed = false;
+			void accountsStore.syncAccount(account.id);
 		} else {
 			formError = accountsStore.errorMessage ?? 'Account sign-in requires the Lectra desktop runtime.';
 			accountsStore.dismissError();
@@ -220,7 +210,7 @@
 	}
 
 	async function handleSyncNow() {
-		if (!activeAccount || accountsStore.syncing) {
+		if (!activeAccount || accountsStore.busy) {
 			return;
 		}
 		confirmingRemoveId = null;
@@ -297,7 +287,7 @@
 
 				<button
 					type="button"
-					disabled={accountsStore.syncing}
+					disabled={accountsStore.busy}
 					onclick={() => void handleSyncNow()}
 					class="inline-flex h-7 items-center gap-1.5 rounded-[6px] border border-[var(--border-subtle)] bg-[var(--surface-elevated-alt)] px-2.5 text-xs font-medium text-[var(--text-primary)] transition-colors hover:border-[var(--border-strong)] hover:bg-[var(--surface-hover)] disabled:cursor-not-allowed disabled:opacity-55"
 				>
@@ -314,7 +304,7 @@
 						<span class="text-[var(--status-danger)]">Remove?</span>
 						<button
 							type="button"
-							disabled={accountsStore.syncing}
+							disabled={accountsStore.busy}
 							onclick={() => void handleConfirmRemove(activeAccount.id)}
 							class="rounded px-1.5 py-0.5 font-medium text-[var(--text-primary)] hover:bg-white/10 disabled:opacity-50"
 						>
@@ -333,7 +323,7 @@
 				{:else}
 					<button
 						type="button"
-						disabled={accountsStore.syncing}
+						disabled={accountsStore.busy}
 						onclick={() => {
 							confirmingRemoveId = activeAccount.id;
 						}}
@@ -348,6 +338,7 @@
 
 			<button
 				type="button"
+				disabled={accountsStore.busy}
 				onclick={() => openAddModal()}
 				class="fluent-btn-accent inline-flex h-7 items-center gap-1.5 rounded-[6px] px-2.5 text-xs font-semibold transition-colors"
 			>
@@ -371,6 +362,9 @@
 						<RefreshCw class="h-3.5 w-3.5 shrink-0 animate-spin text-[var(--accent-primary)]" />
 					{/if}
 					<span class="shrink-0 font-medium text-[var(--text-primary)]">{syncStageLabel}</span>
+					{#if progressAccount && progressAccount.id !== activeAccount?.id}
+						<span class="truncate text-[var(--text-secondary)]">{progressAccount.label}</span>
+					{/if}
 					<span class="truncate text-[var(--text-secondary)]">
 						{visibleProgress.current_course_title ?? visibleProgress.message}
 					</span>
@@ -433,19 +427,39 @@
 							Udemy session expired or Cloudflare check required
 						</p>
 					{/if}
-					<p class="break-words text-[var(--text-primary)]">{accountsStore.errorMessage}</p>
+					<p class="break-words text-[var(--text-primary)]">
+						{errorAccount && errorAccount.id !== activeAccount?.id ? `${errorAccount.label}: ` : ''}{accountsStore.errorMessage}
+					</p>
+					{#if accountsStore.isSessionChallengeError && errorAccount}
+						<p class="text-[var(--text-secondary)]">Complete the check in the sign-in window, then Lectra will retry sync.</p>
+					{/if}
 				</div>
 			</div>
 
 			<div class="flex shrink-0 items-center gap-1.5">
-				{#if accountsStore.isSessionChallengeError}
+				{#if accountsStore.isSessionChallengeError && errorAccount}
 					<button
 						type="button"
-						onclick={() => openAddModal(activeAccount)}
+						disabled={accountsStore.busy}
+						onclick={() => openAddModal(errorAccount)}
 						class="inline-flex h-6 items-center gap-1 rounded-[5px] border border-[var(--status-warning-border)] bg-black/25 px-2 text-[11px] font-medium text-[var(--status-warning)] transition-colors hover:bg-black/40"
 					>
 						<LogIn class="h-3 w-3" />
 						<span>Sign in again</span>
+					</button>
+				{:else if accountsStore.errorCode === 'SYNC' && errorAccount}
+					<button
+						type="button"
+						disabled={accountsStore.busy}
+						onclick={() => {
+							if (errorAccount) {
+								progressDismissed = false;
+								void accountsStore.syncAccount(errorAccount.id);
+							}
+						}}
+						class="rounded px-2 py-1 font-medium text-[var(--text-primary)] hover:bg-white/10 disabled:opacity-50"
+					>
+						Retry sync
 					</button>
 				{/if}
 				<button
@@ -481,7 +495,7 @@
 			<div class="flex items-start justify-between gap-3">
 				<div>
 					<h2 id="add-account-dialog-title" class="text-sm font-semibold text-[var(--text-primary)]">
-						Connect Udemy Account
+						{reconnectId ? 'Sign in to the same account' : 'Connect Udemy Account'}
 					</h2>
 					<p class="mt-0.5 text-xs text-[var(--text-secondary)]">
 						Sign in through an isolated WebView2 window. Session cookies are stored in Windows
@@ -491,6 +505,7 @@
 				<button
 					type="button"
 					onclick={closeModal}
+					disabled={submitting}
 					aria-label="Close modal"
 					class="rounded-[6px] p-1 text-[var(--text-secondary)] transition-colors hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]"
 				>
@@ -507,13 +522,14 @@
 						id="account-label-input"
 						type="text"
 						bind:value={formLabel}
+						disabled={submitting || reconnectId !== null}
 						placeholder="e.g. Personal, Work SSO, Local Library"
 						autocomplete="off"
 						class="h-8 w-full rounded-[6px] border border-[var(--border-strong)] bg-[var(--surface-base)] px-2.5 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent-primary)] focus:outline-none"
 					/>
 				</div>
 
-				<fieldset class="space-y-1.5">
+				<fieldset class="space-y-1.5" disabled={submitting || reconnectId !== null}>
 					<legend class="text-xs font-medium text-[var(--text-primary)]">Account type</legend>
 					<div class="grid grid-cols-2 gap-2">
 						{#each ACCOUNT_TYPE_OPTIONS as option (option.value)}
@@ -547,22 +563,26 @@
 							for="business-subdomain-input"
 							class="block text-xs font-medium text-[var(--text-primary)]"
 						>
-							Organization subdomain
+							Organization portal
 						</label>
 						<div class="flex h-8 items-center overflow-hidden rounded-[6px] border border-[var(--border-strong)] bg-[var(--surface-base)] focus-within:border-[var(--accent-primary)]">
 							<input
 								id="business-subdomain-input"
 								type="text"
 								bind:value={formPortalSubdomain}
-								placeholder="acme-corp"
+								disabled={submitting || reconnectId !== null}
+								placeholder="https://acme-corp.udemy.com"
 								autocomplete="off"
 								class="h-full min-w-0 flex-1 bg-transparent px-2.5 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none"
 							/>
-							<span class="shrink-0 border-l border-[var(--border-subtle)] bg-white/[0.03] px-2.5 py-1.5 font-mono text-[11px] text-[var(--text-secondary)]">
-								.udemy.com
-							</span>
 						</div>
 					</div>
+				{/if}
+
+				{#if submitting}
+					<p role="status" class="text-xs text-[var(--text-secondary)]">
+						Waiting for sign-in — close the sign-in window to cancel.
+					</p>
 				{/if}
 
 				{#if formError}
@@ -590,7 +610,7 @@
 						class="fluent-btn-accent inline-flex h-8 items-center gap-1.5 rounded-[6px] px-3 text-xs font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-55"
 					>
 						<LogIn class="h-3.5 w-3.5" />
-						<span>{submitting ? 'Opening...' : 'Open Sign-In Window'}</span>
+						<span>{submitting ? 'Waiting for sign-in…' : 'Open Sign-In Window'}</span>
 					</button>
 				</div>
 			</form>

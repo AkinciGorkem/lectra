@@ -8,14 +8,13 @@ use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use crate::api::PendingWebviewFetches;
 use crate::auth::{CredentialStore, InMemoryCredentialStore, WindowsKeyringStore};
 use crate::db::Database;
 use crate::downloader::DownloaderRuntime;
 use crate::ecosystem::discord::DiscordPresenceManager;
 use crate::error::{AppError, AppResult};
 use crate::notes_obsidian::obsidian::ObsidianSyncState;
-use crate::player_bridge::ActivePlayerState;
+use crate::player_bridge::{ActivePlayerState, EngineAWindowState};
 use crate::search_ai::StaticEmbeddingModel;
 use crate::windowing::BackdropStatus;
 
@@ -162,7 +161,7 @@ pub struct AppState {
     pub db: Database,
     pub credentials: Arc<dyn CredentialStore>,
     pub tokens: TaskTokens,
-    pub webview_fetches: Arc<PendingWebviewFetches>,
+    pub account_operation: Arc<tokio::sync::Mutex<()>>,
     pub shortcut_lock: Arc<AtomicBool>,
     pub pairing_token: Arc<RwLock<String>>,
     pub downloader_settings: Arc<RwLock<DownloaderSettings>>,
@@ -172,6 +171,7 @@ pub struct AppState {
     pub embedder: Arc<StaticEmbeddingModel>,
     pub backdrop_status: Arc<RwLock<BackdropStatus>>,
     pub player: Arc<RwLock<ActivePlayerState>>,
+    pub player_window_operation: Arc<tokio::sync::Mutex<EngineAWindowState>>,
 }
 
 impl AppState {
@@ -210,7 +210,7 @@ impl AppState {
             db,
             credentials,
             tokens: TaskTokens::new(),
-            webview_fetches: Arc::new(PendingWebviewFetches::new()),
+            account_operation: Arc::new(tokio::sync::Mutex::new(())),
             shortcut_lock: Arc::new(AtomicBool::new(false)),
             pairing_token: Arc::new(RwLock::new(generate_pairing_token())),
             downloader_settings: Arc::new(RwLock::new(downloader_settings)),
@@ -220,12 +220,14 @@ impl AppState {
             embedder,
             backdrop_status: Arc::new(RwLock::new(BackdropStatus::fallback())),
             player: Arc::new(RwLock::new(ActivePlayerState::default())),
+            player_window_operation: Arc::new(tokio::sync::Mutex::new(
+                EngineAWindowState::default(),
+            )),
         }
     }
 
     pub fn shutdown_all(&self) {
         self.tokens.cancel_all();
-        self.webview_fetches.clear();
         self.discord.shutdown();
     }
 

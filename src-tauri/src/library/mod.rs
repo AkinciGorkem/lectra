@@ -71,6 +71,7 @@ pub struct CourseSummaryDto {
     pub completed_lectures: i64,
     pub offline_lectures: i64,
     pub missing_files_count: i64,
+    pub is_listed: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -88,6 +89,7 @@ pub struct LectureRowDto {
     pub is_drm_protected: bool,
     pub offline_status: String,
     pub local_video_path: Option<String>,
+    pub is_listed: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -98,6 +100,7 @@ pub struct SectionCurriculumDto {
     pub object_index: i64,
     pub title: String,
     pub is_pruned: bool,
+    pub is_listed: bool,
     pub lectures: Vec<LectureRowDto>,
 }
 
@@ -125,7 +128,8 @@ const COURSE_SUMMARY_SELECT: &str = "
         COALESCE(agg.total_lectures, 0) AS total_lectures,
         COALESCE(agg.completed_lectures, 0) AS completed_lectures,
         COALESCE(agg.offline_lectures, 0) AS offline_lectures,
-        COALESCE(agg.missing_files_count, 0) AS missing_files_count
+        COALESCE(agg.missing_files_count, 0) AS missing_files_count,
+        c.is_listed
     FROM courses c
     LEFT JOIN (
         SELECT
@@ -161,6 +165,7 @@ fn map_course_summary_row(row: &Row<'_>) -> rusqlite::Result<CourseSummaryDto> {
         completed_lectures: row.get(14)?,
         offline_lectures: row.get(15)?,
         missing_files_count: row.get(16)?,
+        is_listed: row.get(17)?,
     })
 }
 
@@ -299,7 +304,8 @@ pub fn get_course_curriculum_in_db(
                 is_completed,
                 is_drm_protected,
                 offline_status,
-                local_video_path
+                local_video_path,
+                is_listed
              FROM lectures
              WHERE course_id = ?1 AND account_id = ?2
              ORDER BY section_id ASC, object_index ASC, id ASC",
@@ -322,6 +328,7 @@ pub fn get_course_curriculum_in_db(
                 is_drm_protected: is_drm_protected != 0,
                 offline_status: row.get(11)?,
                 local_video_path: row.get(12)?,
+                is_listed: row.get(13)?,
             })
         })?;
 
@@ -335,7 +342,7 @@ pub fn get_course_curriculum_in_db(
         }
 
         let mut section_stmt = conn.prepare(
-            "SELECT id, course_id, account_id, object_index, title, is_pruned
+            "SELECT id, course_id, account_id, object_index, title, is_pruned, is_listed
              FROM sections
              WHERE course_id = ?1 AND account_id = ?2
              ORDER BY object_index ASC, id ASC",
@@ -351,6 +358,7 @@ pub fn get_course_curriculum_in_db(
                 object_index: row.get(3)?,
                 title: row.get(4)?,
                 is_pruned: is_pruned != 0,
+                is_listed: row.get(6)?,
                 lectures: lectures_by_section.remove(&id).unwrap_or_default(),
             })
         })?;
@@ -361,8 +369,40 @@ pub fn get_course_curriculum_in_db(
     })
 }
 
+fn resolve_handoff_lecture_in_db(
+    db: &Database,
+    account_id: &str,
+    remote_id: i64,
+) -> AppResult<Option<i64>> {
+    let account_id = require_account_id(account_id)?;
+    let remote_id = require_positive_id("remote_id", remote_id)?;
+
+    db.with_conn(|conn| {
+        let mut stmt = conn.prepare(
+            "SELECT id FROM lectures
+             WHERE account_id = ?1 AND COALESCE(remote_id, id) = ?2
+               AND (remote_class = 'lecture' OR remote_class IS NULL)
+             LIMIT 2",
+        )?;
+        let mut rows = stmt.query(params![account_id, remote_id])?;
+        let Some(row) = rows.next()? else {
+            return Ok(None);
+        };
+        let id = row.get(0)?;
+        Ok(if rows.next()?.is_some() {
+            None
+        } else {
+            Some(id)
+        })
+    })
+}
+
 pub fn toggle_section_pruned_in_db(db: &Database, section_id: i64, pruned: bool) -> AppResult<f64> {
-    let section_id = require_positive_id("section_id", section_id)?;
+    if section_id == 0 {
+        return Err(AppError::InvalidInput(
+            "section_id must not be zero".to_string(),
+        ));
+    }
 
     db.with_tx(|tx| {
         let owner: Option<(i64, String)> = tx
@@ -516,6 +556,15 @@ pub async fn get_course_curriculum(
     account_id: String,
 ) -> AppResult<CourseCurriculumDto> {
     get_course_curriculum_in_db(&state.db, course_id, &account_id)
+}
+
+#[tauri::command]
+pub async fn resolve_handoff_lecture(
+    state: tauri::State<'_, AppState>,
+    account_id: String,
+    remote_id: i64,
+) -> AppResult<Option<i64>> {
+    resolve_handoff_lecture_in_db(&state.db, &account_id, remote_id)
 }
 
 #[tauri::command]
@@ -725,6 +774,117 @@ mod tests {
     }
 
     #[test]
+    fn retained_rows_remain_in_the_library_with_their_listing_status() {
+        let db = Database::open_in_memory().unwrap();
+        seed_account(&db, "acc-a");
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "INSERT INTO courses (id, account_id, title, is_listed)
+                 VALUES (1, 'acc-a', 'Retained course', 0);
+                 INSERT INTO sections (id, course_id, account_id, object_index, title, is_listed)
+                 VALUES (20, 1, 'acc-a', 1, 'Retained section', 0),
+                        (30, 1, 'acc-a', 2, 'Listed section', 1);
+                 INSERT INTO lectures (
+                     id, section_id, course_id, account_id, object_index, title,
+                     asset_type, offline_status, local_video_path, is_listed
+                 ) VALUES (80, 20, 1, 'acc-a', 1, 'Retained lecture', 'Video', 'complete', '80.mp4', 0),
+                          (90, 30, 1, 'acc-a', 1, 'Listed lecture', 'Video', 'none', NULL, 1);",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+        let summaries = query_courses_in_db(
+            &db,
+            &CourseFilterDto {
+                account_id: Some("acc-a".into()),
+                offline_only: Some(true),
+                ..CourseFilterDto::default()
+            },
+        )
+        .unwrap();
+        let curriculum = get_course_curriculum_in_db(&db, 1, "acc-a").unwrap();
+        assert_eq!(
+            summaries.as_slice(),
+            std::slice::from_ref(&curriculum.course)
+        );
+        assert!(!curriculum.course.is_listed);
+        let [retained, listed] = curriculum.sections.as_slice() else {
+            panic!("expected both retained and listed sections");
+        };
+        assert!(!retained.is_listed);
+        assert!(listed.is_listed);
+        assert_eq!(
+            (
+                retained.lectures[0].id,
+                retained.lectures[0].is_listed,
+                retained.lectures[0].local_video_path.as_deref(),
+            ),
+            (80, false, Some("80.mp4"))
+        );
+        assert!(listed.lectures[0].is_listed);
+    }
+
+    #[test]
+    fn resolves_handoff_only_to_a_unique_lecture_in_the_active_account() {
+        let db = Database::open_in_memory().unwrap();
+        for account_id in ["acc-a", "acc-b", "acc-c"] {
+            seed_account(&db, account_id);
+        }
+
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "INSERT INTO courses (id, account_id, title)
+                 VALUES (1, 'acc-a', 'First'), (1, 'acc-b', 'Second'), (2, 'acc-a', 'Third');
+                 INSERT INTO sections (id, course_id, account_id, object_index, title)
+                 VALUES (10, 1, 'acc-a', 1, 'Chapter'), (20, 1, 'acc-b', 1, 'Chapter'),
+                        (30, 2, 'acc-a', 1, 'Chapter');
+                 INSERT INTO lectures (
+                     id, section_id, course_id, account_id, object_index, title,
+                     asset_type, remote_id, remote_class, is_listed
+                 ) VALUES (100, 10, 1, 'acc-a', 1, 'Lecture', 'Video', 500, 'lecture', 0),
+                          (500, 10, 1, 'acc-a', 2, 'Quiz', 'Quiz', 500, 'quiz', 1),
+                          (200, 20, 1, 'acc-b', 1, 'Lecture', 'Article', 500, 'lecture', 1),
+                          (201, 20, 1, 'acc-b', 2, 'Legacy coding', 'CodingExercise', NULL, NULL, 1),
+                          (202, 20, 1, 'acc-b', 3, 'Practice', 'CodingExercise', 600, 'practice', 1);",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+        let resolve = |account_id, remote_id| {
+            resolve_handoff_lecture_in_db(&db, account_id, remote_id).unwrap()
+        };
+        assert_eq!(resolve("acc-a", 500), Some(100));
+        assert_eq!(resolve("acc-b", 500), Some(200));
+        assert_eq!(resolve("acc-c", 500), None);
+        assert_eq!(resolve("acc-a", 100), None); // A local ID cannot override a known remote ID.
+        assert_eq!(resolve("acc-b", 201), Some(201));
+        assert_eq!(resolve("acc-a", 201), None);
+        assert_eq!(resolve("acc-b", 600), None);
+        assert_eq!(
+            resolve_handoff_lecture_in_db(&db, "acc-a", 0)
+                .unwrap_err()
+                .code(),
+            "INVALID_INPUT"
+        );
+
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO lectures (
+                     id, section_id, course_id, account_id, object_index, title,
+                     asset_type, remote_id, remote_class
+                 ) VALUES (300, 30, 2, 'acc-a', 1, 'Another lecture', 'Video', 500, 'lecture')",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(resolve("acc-a", 500), None);
+        assert_eq!(resolve("acc-b", 500), Some(200));
+    }
+
+    #[test]
     fn toggle_section_pruned_recalculates_completion_ratio_transactionally() {
         let db = Database::open_in_memory().unwrap();
         seed_account(&db, "acc-1");
@@ -738,22 +898,22 @@ mod tests {
             tx.execute(
                 "INSERT INTO sections (id, course_id, account_id, object_index, title, is_pruned)
                  VALUES (101, 10, 'acc-1', 1, 'Core', 0),
-                        (102, 10, 'acc-1', 2, 'Legacy Bonus', 0)",
+                        (-102, 10, 'acc-1', 2, 'General', 0)",
                 [],
             )?;
             tx.execute(
                 "INSERT INTO lectures (id, section_id, course_id, account_id, object_index, title, asset_type, duration_sec, is_completed)
                  VALUES (1001, 101, 10, 'acc-1', 1, 'Ownership', 'Video', 300, 1),
                         (1002, 101, 10, 'acc-1', 2, 'Borrowing', 'Video', 300, 1),
-                        (1003, 102, 10, 'acc-1', 1, 'Old Tooling', 'Video', 300, 0),
-                        (1004, 102, 10, 'acc-1', 2, 'Deprecated API', 'Video', 300, 0)",
+                        (1003, -102, 10, 'acc-1', 1, 'Old Tooling', 'Video', 300, 0),
+                        (1004, -102, 10, 'acc-1', 2, 'Deprecated API', 'Video', 300, 0)",
                 [],
             )?;
             Ok(())
         })
         .unwrap();
 
-        let ratio_after_prune = toggle_section_pruned_in_db(&db, 102, true).unwrap();
+        let ratio_after_prune = toggle_section_pruned_in_db(&db, -102, true).unwrap();
         assert!((ratio_after_prune - 1.0).abs() < f64::EPSILON);
 
         let curriculum = get_course_curriculum_in_db(&db, 10, "acc-1").unwrap();
@@ -768,11 +928,13 @@ mod tests {
         let ratio_restored = toggle_section_pruned_in_db(&db, 101, false).unwrap();
         assert!((ratio_restored - 1.0).abs() < f64::EPSILON);
 
-        let ratio_both_active = toggle_section_pruned_in_db(&db, 102, false).unwrap();
+        let ratio_both_active = toggle_section_pruned_in_db(&db, -102, false).unwrap();
         assert!((ratio_both_active - 0.5).abs() < f64::EPSILON);
 
-        let missing_err = toggle_section_pruned_in_db(&db, 9999, true).unwrap_err();
+        let missing_err = toggle_section_pruned_in_db(&db, -9999, true).unwrap_err();
         assert_eq!(missing_err.code(), "NOT_FOUND");
+        let zero_err = toggle_section_pruned_in_db(&db, 0, true).unwrap_err();
+        assert_eq!(zero_err.code(), "INVALID_INPUT");
     }
 
     #[test]

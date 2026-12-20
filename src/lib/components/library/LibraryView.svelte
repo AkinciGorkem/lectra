@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { onDestroy } from 'svelte';
+	import { onDestroy, untrack } from 'svelte';
 	import {
 		ArrowDown,
 		ArrowUp,
@@ -15,11 +15,12 @@
 		TriangleAlert,
 		X
 	} from 'lucide-svelte';
-	import { accountsStore } from '../../state/accounts.svelte';
+	import { accountsStore as defaultAccounts, type AccountsStore } from '../../state/accounts.svelte';
 	import {
 		formatCourseDuration,
-		libraryStore,
-		normalizeCompletionPercent
+		libraryStore as defaultLibrary,
+		normalizeCompletionPercent,
+		type LibraryStore
 	} from '../../state/library.svelte';
 	import type { CourseSortBy, CourseSummaryDto } from '../../types';
 
@@ -52,11 +53,16 @@
 	const OVERSCAN_ROWS = 2;
 	const SEARCH_DEBOUNCE_MS = 150;
 
+	let { accountsStore = defaultAccounts, libraryStore = defaultLibrary }: {
+		accountsStore?: AccountsStore;
+		libraryStore?: LibraryStore;
+	} = $props();
+
 	let viewportEl = $state<HTMLDivElement | null>(null);
 	let viewportWidth = $state(960);
 	let viewportHeight = $state(640);
 	let scrollTop = $state(0);
-	let searchInput = $state(libraryStore.filter.search ?? '');
+	let searchInput = $state(untrack(() => libraryStore.filter.search ?? ''));
 	let searchDebounceTimer: ReturnType<typeof setTimeout> | null = null;
 
 	const courses = $derived(libraryStore.courses);
@@ -124,11 +130,14 @@
 		}
 	});
 
-	onDestroy(() => {
+	function cancelSearchUpdate(): void {
 		if (searchDebounceTimer !== null) {
 			clearTimeout(searchDebounceTimer);
+			searchDebounceTimer = null;
 		}
-	});
+	}
+
+	onDestroy(cancelSearchUpdate);
 
 	function handleViewportScroll(event: Event & { currentTarget: HTMLDivElement }): void {
 		scrollTop = event.currentTarget.scrollTop;
@@ -136,20 +145,18 @@
 
 	function scheduleSearchUpdate(nextSearch: string): void {
 		searchInput = nextSearch;
-		if (searchDebounceTimer !== null) {
-			clearTimeout(searchDebounceTimer);
-		}
+		cancelSearchUpdate();
+		const accountId = libraryStore.filter.account_id;
 		searchDebounceTimer = setTimeout(() => {
 			searchDebounceTimer = null;
-			libraryStore.setFilter({ search: nextSearch });
+			if (libraryStore.filter.account_id === accountId) {
+				libraryStore.setFilter({ search: nextSearch });
+			}
 		}, SEARCH_DEBOUNCE_MS);
 	}
 
 	function clearSearch(): void {
-		if (searchDebounceTimer !== null) {
-			clearTimeout(searchDebounceTimer);
-			searchDebounceTimer = null;
-		}
+		cancelSearchUpdate();
 		searchInput = '';
 		libraryStore.setFilter({ search: '' });
 	}
@@ -332,6 +339,7 @@
 					<button
 						type="button"
 						onclick={() => {
+							cancelSearchUpdate();
 							searchInput = '';
 							libraryStore.setFilter({
 								search: '',
@@ -405,6 +413,12 @@
 												</span>
 											{/if}
 										</div>
+
+										{#if !course.is_listed}
+											<span class="absolute bottom-2 left-2 rounded bg-black/75 px-1.5 py-0.5 text-[10px] text-[var(--text-secondary)]">
+												No longer listed
+											</span>
+										{/if}
 
 										<div class="absolute top-2 right-2 flex items-center gap-1">
 											{#if course.missing_files_count > 0}

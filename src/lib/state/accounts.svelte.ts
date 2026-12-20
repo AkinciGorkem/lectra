@@ -1,12 +1,5 @@
 import { isTauri } from '@tauri-apps/api/core';
-import { listen, type UnlistenFn } from '@tauri-apps/api/event';
-import {
-	ACCOUNT_AUTHENTICATED_EVENT,
-	listAccounts,
-	openLoginWebview,
-	removeAccount,
-	syncAccountLibrary
-} from '../ipc';
+import { listAccounts, openLoginWebview, removeAccount, syncAccountLibrary } from '../ipc';
 import {
 	SESSION_OR_CLOUDFLARE_CHALLENGE_CODE,
 	formatAppError,
@@ -15,76 +8,44 @@ import {
 	type AccountType,
 	type SyncProgress
 } from '../types';
-
-function sortAccounts(accounts: AccountDto[]): AccountDto[] {
-	return [...accounts].sort((a, b) => {
-		const byLabel = a.label.localeCompare(b.label, undefined, { sensitivity: 'base' });
-		return byLabel !== 0 ? byLabel : a.id.localeCompare(b.id);
-	});
-}
+import { libraryStore, type LibraryStore } from './library.svelte';
 
 export class AccountsStore {
 	accounts = $state<AccountDto[]>([]);
 	activeAccountId = $state<string | null>(null);
-	activeAccount = $derived<AccountDto | null>(
-		this.accounts.find((account) => account.id === this.activeAccountId) ?? null
-	);
+	activeAccount = $derived(this.accounts.find((account) => account.id === this.activeAccountId) ?? null);
 	loading = $state(false);
-	syncing = $state(false);
+	signingIn = $state(false);
+	removing = $state(false);
+	syncingAccountId = $state<string | null>(null);
+	syncing = $derived(this.syncingAccountId !== null);
+	busy = $derived(this.signingIn || this.removing || this.syncing);
 	syncProgress = $state<SyncProgress | null>(null);
+	errorAccountId = $state<string | null>(null);
 	errorMessage = $state<string | null>(null);
 	errorCode = $state<string | null>(null);
 	isSessionChallengeError = $derived(this.errorCode === SESSION_OR_CLOUDFLARE_CHALLENGE_CODE);
 
-	private unlistenAuth: UnlistenFn | null = null;
-	private authListenerPending = false;
+	private listRequestId = 0;
+	private syncRunId = 0;
 
-	constructor() {
-		this.ensureAuthListener();
-	}
+	constructor(private readonly library: LibraryStore = libraryStore) {}
 
-	private setError(err: unknown): void {
+	private setError(err: unknown, accountId: string | null): void {
 		this.errorCode = isAppErrorPayload(err) ? err.code : null;
 		this.errorMessage = formatAppError(err);
+		this.errorAccountId = accountId;
 	}
 
-	private upsertLocalAccount(account: AccountDto): void {
-		const remaining = this.accounts.filter((existing) => existing.id !== account.id);
-		this.accounts = sortAccounts([...remaining, account]);
-	}
-
-	ensureAuthListener(): void {
-		if (!isTauri() || this.unlistenAuth !== null || this.authListenerPending) {
-			return;
-		}
-
-		this.authListenerPending = true;
-		void listen<AccountDto>(ACCOUNT_AUTHENTICATED_EVENT, (event) => {
-			const authenticated = event.payload;
-			this.upsertLocalAccount(authenticated);
-			this.activeAccountId = authenticated.id;
-			this.dismissError();
-			void this.loadAccounts(authenticated.id);
-		})
-			.then((unlisten) => {
-				this.unlistenAuth = unlisten;
-			})
-			.catch((err: unknown) => {
-				this.setError(err);
-			})
-			.finally(() => {
-				this.authListenerPending = false;
-			});
-	}
-
-	disposeAuthListener(): void {
-		this.unlistenAuth?.();
-		this.unlistenAuth = null;
+	private invalidateList(): void {
+		this.listRequestId += 1;
+		this.loading = false;
 	}
 
 	dismissError(): void {
 		this.errorMessage = null;
 		this.errorCode = null;
+		this.errorAccountId = null;
 	}
 
 	selectAccount(id: string | null): void {
@@ -93,106 +54,107 @@ export class AccountsStore {
 		}
 	}
 
-	async loadAccounts(preferredAccountId?: string): Promise<void> {
-		if (!isTauri()) {
-			return;
-		}
-
-		this.ensureAuthListener();
+	async loadAccounts(): Promise<void> {
+		if (!isTauri()) return;
+		const requestId = ++this.listRequestId;
 		this.loading = true;
-
 		try {
 			const fetched = await listAccounts();
+			if (requestId !== this.listRequestId) return;
 			this.accounts = fetched;
-
-			const targetId = preferredAccountId ?? this.activeAccountId;
-			if (targetId && fetched.some((account) => account.id === targetId)) {
-				this.activeAccountId = targetId;
-			} else {
+			if (!fetched.some((account) => account.id === this.activeAccountId)) {
 				this.activeAccountId = fetched[0]?.id ?? null;
 			}
 		} catch (err: unknown) {
-			this.setError(err);
+			if (requestId === this.listRequestId && !this.errorMessage) this.setError(err, null);
 		} finally {
-			this.loading = false;
+			if (requestId === this.listRequestId) this.loading = false;
 		}
 	}
 
 	async addAccount(
 		label: string,
 		accountType: AccountType,
-		portalSubdomain?: string
+		portalSubdomain?: string,
+		accountId?: string
 	): Promise<AccountDto | null> {
-		if (!isTauri()) {
-			return null;
-		}
-
-		this.ensureAuthListener();
+		if (!isTauri() || this.busy) return null;
+		this.signingIn = true;
 		this.dismissError();
-
 		try {
-			const created = await openLoginWebview({ label, accountType, portalSubdomain });
-			this.upsertLocalAccount(created);
-			this.activeAccountId = created.id;
-			return created;
+			const account = await openLoginWebview({ label, accountType, portalSubdomain, accountId });
+			this.invalidateList();
+			const accounts = this.accounts.filter((existing) => existing.id !== account.id);
+			accounts.push(account);
+			accounts.sort((a, b) => a.label.localeCompare(b.label, undefined, { sensitivity: 'base' }) || a.id.localeCompare(b.id));
+			this.accounts = accounts;
+			this.activeAccountId = account.id;
+			this.library.activateAccount(account.id);
+			return account;
 		} catch (err: unknown) {
-			this.setError(err);
+			this.setError(err, accountId ?? null);
 			return null;
+		} finally {
+			this.signingIn = false;
 		}
 	}
 
 	async deleteAccount(id: string): Promise<boolean> {
-		if (!isTauri()) {
-			return false;
-		}
-
+		if (!isTauri() || this.busy) return false;
+		this.removing = true;
 		this.dismissError();
-
 		try {
 			await removeAccount(id);
+			this.invalidateList();
 			this.accounts = this.accounts.filter((account) => account.id !== id);
-			if (this.activeAccountId === id) {
-				this.activeAccountId = this.accounts[0]?.id ?? null;
-			}
-			if (this.syncProgress?.account_id === id) {
-				this.syncProgress = null;
-			}
+			if (this.activeAccountId === id) this.activeAccountId = this.accounts[0]?.id ?? null;
+			if (this.syncProgress?.account_id === id) this.syncProgress = null;
 			return true;
 		} catch (err: unknown) {
-			this.setError(err);
+			this.setError(err, id);
+			void this.loadAccounts();
 			return false;
+		} finally {
+			this.removing = false;
 		}
 	}
 
 	async syncAccount(id: string): Promise<SyncProgress | null> {
-		if (!isTauri() || this.syncing) {
-			return null;
-		}
-
+		if (!isTauri() || this.busy) return null;
+		const runId = ++this.syncRunId;
 		this.dismissError();
-		this.syncing = true;
+		this.syncingAccountId = id;
 		this.syncProgress = null;
-
+		let accepting = true;
 		try {
 			const result = await syncAccountLibrary(id, (progress) => {
-				this.syncProgress = progress;
+				if (accepting && this.syncRunId === runId && this.syncingAccountId === id && progress.account_id === id && progress.stage !== 'completed') {
+					this.syncProgress = progress;
+					if (
+						progress.stage === 'courses_ready' &&
+						this.activeAccountId === id &&
+						this.library.filter.account_id === id
+					) {
+						void this.library.loadCourses();
+					}
+				}
 			});
 			this.syncProgress = result;
-			await this.loadAccounts(id);
 			return result;
 		} catch (err: unknown) {
-			this.setError(err);
+			this.syncProgress = null;
+			this.setError(err, id);
 			return null;
 		} finally {
-			this.syncing = false;
+			accepting = false;
+			this.syncingAccountId = null;
+			void this.loadAccounts();
+			if (this.activeAccountId === id) await this.library.refreshAfterSync(id);
 		}
 	}
 
 	syncActiveAccount(): Promise<SyncProgress | null> {
-		if (!this.activeAccountId) {
-			return Promise.resolve(null);
-		}
-		return this.syncAccount(this.activeAccountId);
+		return this.activeAccountId ? this.syncAccount(this.activeAccountId) : Promise.resolve(null);
 	}
 }
 

@@ -1,19 +1,26 @@
 pub mod scripts;
 
+use std::fmt;
+use std::future::Future;
 use std::path::Path;
-use std::sync::PoisonError;
+use std::sync::{PoisonError, RwLock};
+use std::time::Duration;
 
 use chrono::{Local, Utc};
 use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
-use tauri::webview::Cookie;
 use tauri::{
     Emitter, LogicalPosition, LogicalSize, Manager, Position, Rect, Size, Webview, WebviewBuilder,
     WebviewUrl,
 };
+use tokio::sync::watch;
+use tokio_util::sync::CancellationToken;
 use url::Url;
+use uuid::Uuid;
 
-use crate::auth::{self, CookieRecord};
+use crate::api::course_route::{self, CourseAddress};
+use crate::api::webview;
+use crate::auth;
 use crate::db::Database;
 use crate::error::{AppError, AppResult};
 use crate::smtc::{self, SmtcMetadata};
@@ -192,18 +199,13 @@ pub struct PlaybackTickResult {
     pub today_watched_seconds: i64,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ChildVisibilityAction {
-    Show,
-    Hide,
-    NoOp,
-}
-
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ActivePlayerState {
     pub mounted: Option<MountedLectureDto>,
     pub rect: Option<LogicalRect>,
-    pub engine_a_visible: bool,
+    overlay_blocked: bool,
+    engine_a_visible: bool,
+    engine_a_owner: Option<String>,
 }
 
 impl ActivePlayerState {
@@ -217,26 +219,35 @@ impl ActivePlayerState {
         Ok(())
     }
 
-    fn apply_visibility(&mut self, visible: bool) -> ChildVisibilityAction {
-        if visible {
-            if self.active_engine() == Some(PlaybackEngine::EngineA) {
-                self.engine_a_visible = true;
-                ChildVisibilityAction::Show
-            } else {
-                self.engine_a_visible = false;
-                ChildVisibilityAction::NoOp
-            }
-        } else {
-            self.engine_a_visible = false;
-            ChildVisibilityAction::Hide
-        }
+    fn wants_engine_a_visible(&self) -> bool {
+        !self.overlay_blocked && self.active_engine() == Some(PlaybackEngine::EngineA)
+    }
+
+    fn can_reuse_engine_a(&self, account_id: &str) -> bool {
+        self.engine_a_owner.as_deref() == Some(account_id)
+    }
+}
+
+#[derive(Default)]
+pub struct EngineAWindowState {
+    page_load: Option<watch::Receiver<webview::Navigation>>,
+}
+
+impl fmt::Debug for EngineAWindowState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EngineAWindowState")
+            .field("observing", &self.page_load.is_some())
+            .finish()
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct LectureMountContext {
     lecture_id: i64,
+    remote_id: i64,
+    remote_class: Option<String>,
     course_id: i64,
+    course_path: Option<String>,
     course_title: String,
     account_id: String,
     title: String,
@@ -249,6 +260,38 @@ struct LectureMountContext {
     attachments_json: String,
     portal_subdomain: String,
     keyring_service_key: String,
+}
+
+impl LectureMountContext {
+    fn lesson_segment(&self) -> &'static str {
+        match self.remote_class.as_deref() {
+            Some("quiz") => "quiz",
+            None if self.asset_type == "Quiz" => "quiz",
+            _ => "lecture",
+        }
+    }
+
+    fn course_address(&self) -> Option<CourseAddress<'_>> {
+        CourseAddress::from_catalog_path(self.course_path.as_deref()?, self.course_id)
+    }
+
+    fn lecture_url(&self, address: CourseAddress<'_>) -> AppResult<Url> {
+        build_lecture_url(
+            &self.portal_subdomain,
+            address,
+            self.remote_id,
+            self.lesson_segment(),
+        )
+    }
+
+    fn catalog_locator(&self) -> AppResult<Url> {
+        let portal = auth::validate_portal_subdomain(&self.portal_subdomain)?;
+        Url::parse(&format!(
+            "https://{portal}.udemy.com/course/{}/",
+            self.course_id
+        ))
+        .map_err(|_| AppError::InvalidInput("Invalid course locator.".into()))
+    }
 }
 
 pub fn select_playback_engine(
@@ -272,33 +315,20 @@ pub fn select_playback_engine(
     PlaybackEngine::EngineA
 }
 
-pub fn build_lecture_url(
+fn build_lecture_url(
     portal_subdomain: &str,
-    course_id: i64,
-    lecture_id: i64,
-    asset_type: &str,
+    address: CourseAddress<'_>,
+    remote_id: i64,
+    segment: &str,
 ) -> AppResult<Url> {
-    if course_id <= 0 {
-        return Err(AppError::InvalidInput(format!(
-            "course_id must be positive, got {course_id}"
-        )));
+    if remote_id <= 0 {
+        return Err(AppError::InvalidInput("Invalid Udemy lesson ID.".into()));
     }
-    if lecture_id <= 0 {
-        return Err(AppError::InvalidInput(format!(
-            "lecture_id must be positive, got {lecture_id}"
-        )));
-    }
-
     let portal = auth::validate_portal_subdomain(portal_subdomain)?;
-    let segment = if asset_type == "Quiz" {
-        "quiz"
-    } else {
-        "lecture"
-    };
-
-    let raw = format!("https://{portal}.udemy.com/course/{course_id}/learn/{segment}/{lecture_id}");
-    Url::parse(&raw)
-        .map_err(|err| AppError::InvalidInput(format!("invalid Udemy lecture URL: {err}")))
+    Url::parse(&format!(
+        "https://{portal}.udemy.com/course/{address}/learn/{segment}/{remote_id}"
+    ))
+    .map_err(|_| AppError::InvalidInput("Invalid Udemy lesson URL.".into()))
 }
 
 fn load_lecture_mount_context(db: &Database, lecture_id: i64) -> AppResult<LectureMountContext> {
@@ -325,7 +355,10 @@ fn load_lecture_mount_context(db: &Database, lecture_id: i64) -> AppResult<Lectu
                         l.attachments_json,
                         c.is_drm_flagged,
                         a.portal_subdomain,
-                        a.keyring_service_key
+                        a.keyring_service_key,
+                        COALESCE(l.remote_id, l.id),
+                        l.remote_class,
+                        c.remote_course_path
                  FROM lectures l
                  INNER JOIN courses c
                          ON c.id = l.course_id AND c.account_id = l.account_id
@@ -338,6 +371,9 @@ fn load_lecture_mount_context(db: &Database, lecture_id: i64) -> AppResult<Lectu
                     let course_drm: i64 = row.get(12)?;
                     Ok(LectureMountContext {
                         lecture_id: row.get(0)?,
+                        remote_id: row.get(15)?,
+                        remote_class: row.get(16)?,
+                        course_path: row.get(17)?,
                         course_id: row.get(1)?,
                         course_title: row.get(2)?,
                         account_id: row.get(3)?,
@@ -365,131 +401,269 @@ fn touch_course_last_accessed(
     course_id: i64,
     account_id: &str,
     accessed_at: i64,
+    verified_path: Option<&str>,
 ) -> AppResult<()> {
     db.with_conn(|conn| {
         conn.execute(
             "UPDATE courses
-             SET last_accessed_at = ?1
+             SET last_accessed_at = ?1, remote_course_path = COALESCE(?4, remote_course_path)
              WHERE id = ?2 AND account_id = ?3",
-            params![accessed_at, course_id, account_id],
+            params![accessed_at, course_id, account_id, verified_path],
         )?;
         Ok(())
     })
 }
 
-fn seed_child_webview_cookies(webview: &Webview, cookies: &[CookieRecord], portal_subdomain: &str) {
-    if cookies.is_empty() {
-        return;
-    }
-    let default_domain = format!("{portal_subdomain}.udemy.com");
-    for record in cookies {
-        if record.value.trim().is_empty() {
-            continue;
-        }
-        let domain = if record.domain.trim().is_empty() {
-            default_domain.clone()
-        } else {
-            record.domain.trim().to_string()
-        };
-        let path = record
-            .path
-            .as_deref()
-            .filter(|p| !p.trim().is_empty())
-            .unwrap_or("/")
-            .to_string();
-
-        let cookie = Cookie::build((record.name.clone(), record.value.clone()))
-            .domain(domain)
-            .path(path)
-            .secure(record.secure)
-            .http_only(record.http_only)
-            .build();
-
-        if let Err(err) = webview.set_cookie(cookie) {
-            tracing::warn!(
-                cookie_name = %record.name,
-                error = %err,
-                "failed to seed session cookie into Engine A child webview"
-            );
-        }
-    }
-}
-
-fn unload_engine_a_child(app: &tauri::AppHandle) {
-    let Some(child) = app.get_webview(ENGINE_A_LABEL) else {
-        return;
-    };
-
-    if let Err(err) = child.eval(scripts::ENGINE_A_TEARDOWN_SNIPPET) {
-        tracing::warn!(
-            error = %err,
-            "failed to run Engine A media teardown script before unload"
-        );
-    }
-
-    if let Ok(blank_url) = Url::parse("about:blank") {
-        if let Err(err) = child.navigate(blank_url) {
-            tracing::warn!(
-                error = %err,
-                "failed to navigate Engine A child webview to about:blank before teardown"
-            );
-        }
-    }
-
-    if let Err(err) = child.hide() {
-        tracing::warn!(error = %err, "failed to hide Engine A child webview");
-    }
-
-    if let Err(err) = child.close() {
-        tracing::warn!(error = %err, "failed to close Engine A child webview");
-    }
-}
-
-fn mount_engine_a_child(
+async fn unload_engine_a_child(
     app: &tauri::AppHandle,
     state: &AppState,
-    lecture_url: Url,
-    rect: LogicalRect,
-    portal_subdomain: &str,
-    cookies: &[CookieRecord],
+    window_state: &mut EngineAWindowState,
 ) -> AppResult<()> {
-    if let Some(existing) = app.get_webview(ENGINE_A_LABEL) {
-        if let Err(err) = existing.eval(scripts::ENGINE_A_TEARDOWN_SNIPPET) {
-            tracing::warn!(
-                error = %err,
-                "failed to run Engine A media teardown script before navigation"
-            );
-        }
-        seed_child_webview_cookies(&existing, cookies, portal_subdomain);
-        existing
-            .navigate(lecture_url)
-            .map_err(|err| AppError::Windowing(format!("failed to navigate Engine A: {err}")))?;
-        existing.set_bounds(rect.to_tauri_rect()).map_err(|err| {
-            AppError::Windowing(format!("failed to update Engine A bounds: {err}"))
-        })?;
-        existing
-            .show()
-            .map_err(|err| AppError::Windowing(format!("failed to show Engine A: {err}")))?;
-        return Ok(());
+    window_state.page_load = None;
+    {
+        let mut player = state.player.write().unwrap_or_else(PoisonError::into_inner);
+        player.engine_a_owner = None;
+        player.engine_a_visible = false;
     }
+    let Some(child) = app.get_webview(ENGINE_A_LABEL) else {
+        return Ok(());
+    };
+    let _ = child.hide();
+    let _ = child.eval(scripts::ENGINE_A_TEARDOWN_SNIPPET);
+    if let Ok(blank) = Url::parse("about:blank") {
+        let _ = child.navigate(blank);
+    }
+    child
+        .close()
+        .map_err(|_| AppError::Windowing("Could not close Engine A.".into()))?;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while app.get_webview(ENGINE_A_LABEL).is_some() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .map_err(|_| AppError::Windowing("Engine A did not deregister.".into()))
+}
 
-    let main_window = app
-        .get_window("main")
-        .ok_or_else(|| AppError::Windowing("parent 'main' window not found".to_string()))?;
+async fn navigate_engine_a(
+    child: &Webview,
+    mut page_load: watch::Receiver<webview::Navigation>,
+    requested: Url,
+    cancel: &CancellationToken,
+) -> AppResult<Url> {
+    let before = page_load.borrow_and_update().generation;
+    child
+        .navigate(requested)
+        .map_err(|_| AppError::Windowing("Could not navigate Engine A.".into()))?;
+    let load = async {
+        loop {
+            page_load.changed().await.map_err(|_| {
+                AppError::Windowing("The Engine A window closed during navigation.".into())
+            })?;
+            let snapshot = page_load.borrow_and_update().clone();
+            if snapshot.generation > before && snapshot.finished {
+                if let Some(url) = snapshot.url.filter(|url| url.as_str() != "about:blank") {
+                    if let Ok(current) = child.url() {
+                        if current.origin() == url.origin() && current.path() == url.path() {
+                            return Ok(current);
+                        }
+                    }
+                }
+            }
+        }
+    };
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => Err(AppError::Cancelled),
+        _ = tokio::time::sleep(Duration::from_secs(20)) => {
+            Err(AppError::Windowing("The Udemy lesson did not finish loading. Try opening it again.".into()))
+        },
+        loaded = load => loaded,
+    }
+}
 
-    let profile_dir = state.data_dir.join("webviews").join(ENGINE_A_LABEL);
-    let builder = WebviewBuilder::new(ENGINE_A_LABEL, WebviewUrl::External(lecture_url))
-        .data_directory(profile_dir)
-        .initialization_script(scripts::ENGINE_A_INIT_SCRIPT);
+fn check_player_origin(url: &Url, catalog: &Url) -> AppResult<()> {
+    if !webview::secure_origin(url)
+        || url.origin() != catalog.origin()
+        || url.path().starts_with("/join/")
+    {
+        return Err(webview::session_error(
+            "Udemy did not open the lesson on the signed-in portal. Sign in again.",
+        ));
+    }
+    Ok(())
+}
 
-    let child = main_window
-        .add_child(builder, rect.clamped_position(), rect.clamped_size())
-        .map_err(|err| {
-            AppError::Windowing(format!("failed to mount Engine A child webview: {err}"))
-        })?;
+async fn open_lesson_route<F, Fut>(
+    context: &LectureMountContext,
+    catalog: Url,
+    mut navigate: F,
+) -> AppResult<(Url, String)>
+where
+    F: FnMut(Url) -> Fut,
+    Fut: Future<Output = AppResult<Url>>,
+{
+    let catalog_page;
+    let address = if let Some(address) = context.course_address() {
+        address
+    } else {
+        // For an existing library, follow Udemy's catalog redirect for this course ID.
+        catalog_page = navigate(catalog.clone()).await?;
+        check_player_origin(&catalog_page, &catalog)?;
+        course_route::catalog_address(&catalog_page, context.course_id).ok_or_else(|| {
+            AppError::Windowing(
+                "Udemy did not return a course address. Sync the account and try again.".into(),
+            )
+        })?
+    };
 
-    seed_child_webview_cookies(&child, cookies, portal_subdomain);
+    let document = navigate(context.lecture_url(address)?).await?;
+    check_player_origin(&document, &catalog)?;
+    if let Some(actual) = course_route::lesson_address(
+        &document,
+        context.course_id,
+        context.lesson_segment(),
+        context.remote_id,
+    ) {
+        return Ok((context.lecture_url(actual)?, actual.to_string()));
+    }
+    if let Some(updated) = course_route::catalog_address(&document, context.course_id)
+        .filter(|actual| *actual != address)
+    {
+        let document = navigate(context.lecture_url(updated)?).await?;
+        check_player_origin(&document, &catalog)?;
+        if let Some(actual) = course_route::lesson_address(
+            &document,
+            context.course_id,
+            context.lesson_segment(),
+            context.remote_id,
+        ) {
+            return Ok((context.lecture_url(actual)?, actual.to_string()));
+        }
+    }
+    Err(AppError::Windowing("Udemy opened a different page instead of the requested lesson. Verify course access or sign in again.".into()))
+}
 
+async fn mount_engine_a_child(
+    app: &tauri::AppHandle,
+    state: &AppState,
+    window_state: &mut EngineAWindowState,
+    context: &LectureMountContext,
+) -> AppResult<(Url, String)> {
+    let reuse = state
+        .player
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .can_reuse_engine_a(&context.account_id);
+    if !reuse {
+        unload_engine_a_child(app, state, window_state).await?;
+    }
+    let secrets =
+        auth::load_account_secrets(state.credentials.as_ref(), &context.keyring_service_key)?
+            .ok_or_else(|| {
+                webview::session_error("Missing player session credentials. Sign in again.")
+            })?;
+    let catalog = context.catalog_locator()?;
+    let host = catalog
+        .host_str()
+        .ok_or_else(|| AppError::InvalidInput("Invalid lecture portal.".into()))?;
+
+    let child = if let Some(existing) = app.get_webview(ENGINE_A_LABEL) {
+        let _ = existing.eval(scripts::ENGINE_A_TEARDOWN_SNIPPET);
+        existing
+    } else {
+        let main = app
+            .get_window("main")
+            .ok_or_else(|| AppError::Windowing("Parent window not found.".into()))?;
+        let profile = Uuid::parse_str(&context.account_id)
+            .map_err(|_| AppError::InvalidInput("Invalid player account identifier.".into()))?;
+        let blank = Url::parse("about:blank")
+            .map_err(|_| AppError::Windowing("Invalid blank player URL.".into()))?;
+        let (tx, rx) = watch::channel(webview::Navigation::default());
+        let builder = WebviewBuilder::new(ENGINE_A_LABEL, WebviewUrl::External(blank))
+            .profile_identifier(*profile.as_bytes())
+            .initialization_script(scripts::ENGINE_A_INIT_SCRIPT)
+            .on_page_load(move |_, payload| {
+                tx.send_modify(|nav| nav.record(payload.url(), payload.event()));
+            });
+        let child = main
+            .add_child(
+                builder,
+                LogicalPosition::new(-2.0, -2.0),
+                LogicalSize::new(1.0, 1.0),
+            )
+            .map_err(|_| AppError::Windowing("Could not mount Engine A.".into()))?;
+        window_state.page_load = Some(rx);
+        child
+    };
+
+    child
+        .hide()
+        .map_err(|_| AppError::Windowing("Could not hide Engine A before navigation.".into()))?;
+    webview::seed_cookies(host, &secrets.cookies, |cookie| child.set_cookie(cookie))?;
+    let pages = window_state
+        .page_load
+        .as_ref()
+        .ok_or_else(|| AppError::Windowing("Engine A navigation state is unavailable.".into()))?;
+    let cancel = &state.tokens.root;
+    let result = open_lesson_route(context, catalog, |url| {
+        navigate_engine_a(&child, pages.clone(), url, cancel)
+    })
+    .await?;
+    state
+        .player
+        .write()
+        .unwrap_or_else(PoisonError::into_inner)
+        .engine_a_owner = Some(context.account_id.clone());
+    Ok(result)
+}
+
+// Caller holds player_window_operation. Visibility intent can change while the native call
+// is in flight; converge on the latest intent without blocking the player state lock on it.
+fn reconcile_visibility(
+    player: &RwLock<ActivePlayerState>,
+    mut apply: impl FnMut(bool) -> AppResult<bool>,
+) -> AppResult<()> {
+    loop {
+        let desired = {
+            let player = player.read().unwrap_or_else(PoisonError::into_inner);
+            let desired = player.wants_engine_a_visible();
+            if player.engine_a_visible == desired {
+                return Ok(());
+            }
+            desired
+        };
+        let visible = apply(desired)?;
+        let mut player = player.write().unwrap_or_else(PoisonError::into_inner);
+        player.engine_a_visible = visible;
+        if player.wants_engine_a_visible() == desired {
+            return Ok(());
+        }
+    }
+}
+
+fn sync_child_visibility(app: &tauri::AppHandle, state: &AppState) -> AppResult<()> {
+    reconcile_visibility(&state.player, |visible| {
+        let Some(child) = app.get_webview(ENGINE_A_LABEL) else {
+            return Ok(false);
+        };
+        let result = if visible { child.show() } else { child.hide() };
+        result.map_err(|_| AppError::Windowing("Could not change Engine A visibility.".into()))?;
+        Ok(visible)
+    })
+}
+
+fn sync_child_bounds(app: &tauri::AppHandle, state: &AppState) -> AppResult<()> {
+    let rect = state
+        .player
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .rect;
+    if let (Some(rect), Some(child)) = (rect, app.get_webview(ENGINE_A_LABEL)) {
+        child
+            .set_bounds(rect.to_tauri_rect())
+            .map_err(|_| AppError::Windowing("Could not resize Engine A.".into()))?;
+    }
     Ok(())
 }
 
@@ -504,12 +678,6 @@ pub async fn mount_course_lecture(
     rect.validate()?;
 
     let context = load_lecture_mount_context(&state.db, lecture_id)?;
-    let lecture_url = build_lecture_url(
-        &context.portal_subdomain,
-        context.course_id,
-        context.lecture_id,
-        &context.asset_type,
-    )?;
 
     let engine = select_playback_engine(
         context.is_drm_protected,
@@ -518,59 +686,66 @@ pub async fn mount_course_lecture(
         context.local_video_path.as_deref(),
     );
 
-    let engine_a_visible = match engine {
-        PlaybackEngine::EngineA => {
-            let cookies = match auth::load_account_secrets(
-                state.credentials.as_ref(),
-                &context.keyring_service_key,
-            ) {
-                Ok(Some(secrets)) => secrets.cookies,
-                Ok(None) => Vec::new(),
-                Err(err) => {
-                    tracing::warn!(
-                        account_id = %context.account_id,
-                        error = %err,
-                        "failed to load account session cookies for Engine A"
-                    );
-                    Vec::new()
-                }
-            };
-
-            mount_engine_a_child(
-                &app,
-                &state,
-                lecture_url.clone(),
-                rect,
-                &context.portal_subdomain,
-                &cookies,
-            )?;
-            true
-        }
-        PlaybackEngine::EngineB => {
-            // Archive locations can change between downloads and across restarts.
-            // Grant only the existing video selected from the lecture database.
-            let path = context
-                .local_video_path
+    let mut window_state = state.player_window_operation.lock().await;
+    if engine == PlaybackEngine::EngineB {
+        // Archive locations can change between downloads and across restarts.
+        let path = context
+            .local_video_path
+            .as_deref()
+            .map(str::trim)
+            .ok_or_else(|| AppError::NotFound("offline lecture video".into()))?;
+        let path = Path::new(path).canonicalize()?;
+        app.asset_protocol_scope()
+            .allow_file(&path)
+            .map_err(|err| AppError::Windowing(format!("failed to allow offline video: {err}")))?;
+    }
+    {
+        let mut player = state.player.write().unwrap_or_else(PoisonError::into_inner);
+        player.mounted = None;
+        player.rect = Some(rect);
+    }
+    sync_child_visibility(&app, &state)?;
+    let mount = async {
+        let (url, verified_path) = match engine {
+            PlaybackEngine::EngineA => {
+                let (url, path) =
+                    mount_engine_a_child(&app, &state, &mut window_state, &context).await?;
+                sync_child_bounds(&app, &state)?;
+                (url, Some(path))
+            }
+            PlaybackEngine::EngineB => {
+                unload_engine_a_child(&app, &state, &mut window_state).await?;
+                let url = match context.course_address() {
+                    Some(address) => context.lecture_url(address)?,
+                    None => context.catalog_locator()?,
+                };
+                (url, None)
+            }
+        };
+        touch_course_last_accessed(
+            &state.db,
+            context.course_id,
+            &context.account_id,
+            Utc::now().timestamp(),
+            verified_path
                 .as_deref()
-                .map(str::trim)
-                .ok_or_else(|| AppError::NotFound("offline lecture video".to_string()))?;
-            let path = Path::new(path).canonicalize()?;
-            app.asset_protocol_scope()
-                .allow_file(&path)
-                .map_err(|err| {
-                    AppError::Windowing(format!("failed to allow offline video: {err}"))
-                })?;
-            unload_engine_a_child(&app);
-            false
+                .filter(|path| Some(*path) != context.course_path.as_deref()),
+        )?;
+        Ok::<_, AppError>(url)
+    }
+    .await;
+    let lecture_url = match mount {
+        Ok(url) => url,
+        Err(err) => {
+            if unload_engine_a_child(&app, &state, &mut window_state)
+                .await
+                .is_err()
+            {
+                tracing::warn!("could not clean up failed Engine A mount");
+            }
+            return Err(err);
         }
     };
-
-    touch_course_last_accessed(
-        &state.db,
-        context.course_id,
-        &context.account_id,
-        Utc::now().timestamp(),
-    )?;
 
     let local_video_path = match engine {
         PlaybackEngine::EngineB => context.local_video_path,
@@ -592,11 +767,24 @@ pub async fn mount_course_lecture(
         attachments_json: context.attachments_json,
     };
 
-    {
-        let mut player = state.player.write().unwrap_or_else(PoisonError::into_inner);
-        player.mounted = Some(dto.clone());
-        player.rect = Some(rect);
-        player.engine_a_visible = engine_a_visible;
+    state
+        .player
+        .write()
+        .unwrap_or_else(PoisonError::into_inner)
+        .mounted = Some(dto.clone());
+    if let Err(err) = sync_child_visibility(&app, &state) {
+        state
+            .player
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .mounted = None;
+        if unload_engine_a_child(&app, &state, &mut window_state)
+            .await
+            .is_err()
+        {
+            tracing::warn!("could not clean up failed Engine A visibility change");
+        }
+        return Err(err);
     }
 
     smtc::update_app_smtc_metadata(
@@ -625,13 +813,8 @@ pub async fn resize_child_player(
         player.update_bounds(rect)?;
     }
 
-    if let Some(child) = app.get_webview(ENGINE_A_LABEL) {
-        child
-            .set_bounds(rect.to_tauri_rect())
-            .map_err(|err| AppError::Windowing(format!("failed to resize Engine A: {err}")))?;
-    }
-
-    Ok(())
+    let _operation = state.player_window_operation.lock().await;
+    sync_child_bounds(&app, &state)
 }
 
 #[tauri::command]
@@ -640,24 +823,13 @@ pub async fn set_child_player_visibility(
     state: tauri::State<'_, AppState>,
     visible: bool,
 ) -> AppResult<()> {
-    let action = {
-        let mut player = state.player.write().unwrap_or_else(PoisonError::into_inner);
-        player.apply_visibility(visible)
-    };
-
-    if let Some(child) = app.get_webview(ENGINE_A_LABEL) {
-        match action {
-            ChildVisibilityAction::Show => child
-                .show()
-                .map_err(|err| AppError::Windowing(format!("failed to show Engine A: {err}")))?,
-            ChildVisibilityAction::Hide => child
-                .hide()
-                .map_err(|err| AppError::Windowing(format!("failed to hide Engine A: {err}")))?,
-            ChildVisibilityAction::NoOp => {}
-        }
-    }
-
-    Ok(())
+    state
+        .player
+        .write()
+        .unwrap_or_else(PoisonError::into_inner)
+        .overlay_blocked = !visible;
+    let _operation = state.player_window_operation.lock().await;
+    sync_child_visibility(&app, &state)
 }
 
 pub fn record_playback_tick_in_db(
@@ -987,44 +1159,56 @@ mod tests {
     }
 
     #[test]
-    fn build_lecture_url_formats_portal_and_asset_routes_and_validates_inputs() {
-        assert_eq!(
-            build_lecture_url("www", 101, 202, "Video")
-                .unwrap()
-                .as_str(),
-            "https://www.udemy.com/course/101/learn/lecture/202"
-        );
-        assert_eq!(
-            build_lecture_url("Acme-Corp", 101, 303, "Quiz")
-                .unwrap()
-                .as_str(),
-            "https://acme-corp.udemy.com/course/101/learn/quiz/303"
-        );
-        assert_eq!(
-            build_lecture_url("gale", 55, 77, "CodingExercise")
-                .unwrap()
-                .as_str(),
-            "https://gale.udemy.com/course/55/learn/lecture/77"
-        );
-
-        assert_eq!(
-            build_lecture_url("trk", 101, 202, "Video")
-                .unwrap_err()
-                .code(),
-            "INVALID_INPUT"
-        );
-        assert_eq!(
-            build_lecture_url("www", 0, 202, "Video")
-                .unwrap_err()
-                .code(),
-            "INVALID_INPUT"
-        );
-        assert_eq!(
-            build_lecture_url("www", 101, -5, "Video")
-                .unwrap_err()
-                .code(),
-            "INVALID_INPUT"
-        );
+    fn build_lecture_url_formats_portal_and_class_routes_and_validates_inputs() {
+        let published = CourseAddress::Published("rust-systems");
+        for (portal, address, id, segment, expected) in [
+            (
+                "www",
+                published,
+                202,
+                "lecture",
+                "https://www.udemy.com/course/rust-systems/learn/lecture/202",
+            ),
+            (
+                "Acme-Corp",
+                published,
+                303,
+                "quiz",
+                "https://acme-corp.udemy.com/course/rust-systems/learn/quiz/303",
+            ),
+            (
+                "gale",
+                CourseAddress::Published("%C3%BCber-rust"),
+                77,
+                "lecture",
+                "https://gale.udemy.com/course/%C3%BCber-rust/learn/lecture/77",
+            ),
+            (
+                "www",
+                CourseAddress::Draft(101),
+                202,
+                "lecture",
+                "https://www.udemy.com/course/draft/101/learn/lecture/202",
+            ),
+        ] {
+            assert_eq!(
+                build_lecture_url(portal, address, id, segment)
+                    .unwrap()
+                    .as_str(),
+                expected
+            );
+        }
+        assert!(build_lecture_url("trk", published, 202, "lecture").is_err());
+        assert!(build_lecture_url("www", published, -5, "lecture").is_err());
+        for invalid in [
+            "101",
+            "other%2Flearn",
+            "../other",
+            "course?extra",
+            "draft/99",
+        ] {
+            assert!(CourseAddress::from_catalog_path(invalid, 101).is_none());
+        }
     }
 
     #[test]
@@ -1039,8 +1223,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn load_lecture_mount_context_and_touch_last_accessed_roundtrip() {
+    #[tokio::test]
+    async fn load_lecture_mount_context_and_touch_last_accessed_roundtrip() {
         let state = AppState::new_in_memory(PathBuf::from("test-player-bridge")).unwrap();
         let account = AccountDto {
             id: "acc-player".to_string(),
@@ -1069,11 +1253,19 @@ mod tests {
                     "INSERT INTO lectures (
                         id, section_id, course_id, account_id, object_index,
                         title, asset_type, duration_sec, last_position_sec,
-                        is_drm_protected, offline_status, local_video_path
+                        is_drm_protected, offline_status, local_video_path, remote_id, remote_class
                      ) VALUES (
                         1000, 100, 10, 'acc-player', 1,
                         'Ownership Deep Dive', 'Video', 620, 45,
-                        0, 'complete', 'C:/offline/1000.mp4'
+                        0, 'complete', 'C:/offline/1000.mp4', 72, 'lecture'
+                     ), (
+                        1001, 100, 10, 'acc-player', 2,
+                        'Coding problem', 'CodingExercise', 0, 0,
+                        0, 'none', NULL, 72, 'quiz'
+                     ), (
+                        1002, 100, 10, 'acc-player', 3,
+                        'Legacy quiz', 'Quiz', 0, 0,
+                        0, 'none', NULL, NULL, NULL
                      )",
                     [],
                 )?;
@@ -1089,8 +1281,134 @@ mod tests {
         assert_eq!(ctx.last_position_sec, 45);
         assert_eq!(ctx.duration_sec, 620);
         assert!(!ctx.is_drm_protected);
+        assert_eq!(
+            ctx.lecture_url(CourseAddress::Published("rust-systems"))
+                .unwrap()
+                .as_str(),
+            "https://acme.udemy.com/course/rust-systems/learn/lecture/72"
+        );
 
-        touch_course_last_accessed(&state.db, 10, "acc-player", 1_750_000_000).unwrap();
+        let coding = load_lecture_mount_context(&state.db, 1001).unwrap();
+        assert_eq!(coding.lecture_id, 1001);
+        assert_eq!(coding.asset_type, "CodingExercise");
+        assert_eq!(
+            coding
+                .lecture_url(CourseAddress::Published("rust-systems"))
+                .unwrap()
+                .as_str(),
+            "https://acme.udemy.com/course/rust-systems/learn/quiz/72"
+        );
+
+        let legacy = load_lecture_mount_context(&state.db, 1002).unwrap();
+        assert_eq!(
+            legacy
+                .lecture_url(CourseAddress::Published("rust-systems"))
+                .unwrap()
+                .as_str(),
+            "https://acme.udemy.com/course/rust-systems/learn/quiz/1002"
+        );
+
+        let mut requests = [
+            (
+                "/course/10/",
+                "https://acme.udemy.com/tr/course/rust-systems/",
+            ),
+            (
+                "/course/rust-systems/learn/lecture/72",
+                "https://acme.udemy.com/course/rust-systems/learn/lecture/72#overview",
+            ),
+        ]
+        .into_iter();
+        let open = open_lesson_route(&ctx, ctx.catalog_locator().unwrap(), |url| {
+            let (path, result) = requests.next().unwrap();
+            assert_eq!(url.path(), path);
+            std::future::ready(Ok(Url::parse(result).unwrap()))
+        })
+        .await
+        .unwrap();
+        assert_eq!(open.0.path(), "/course/rust-systems/learn/lecture/72");
+        assert!(requests.next().is_none());
+        let mut draft_requests = [
+            ("/course/10/", "https://acme.udemy.com/course/draft/10/"),
+            (
+                "/course/draft/10/learn/lecture/72",
+                "https://acme.udemy.com/course/draft/10/learn/lecture/72",
+            ),
+        ]
+        .into_iter();
+        let draft = open_lesson_route(&ctx, ctx.catalog_locator().unwrap(), |url| {
+            let (path, result) = draft_requests.next().unwrap();
+            assert_eq!(url.path(), path);
+            std::future::ready(Ok(Url::parse(result).unwrap()))
+        })
+        .await
+        .unwrap();
+        assert_eq!(draft.0.path(), "/course/draft/10/learn/lecture/72");
+        assert_eq!(draft.1, "draft/10");
+        assert!(draft_requests.next().is_none());
+        let wrong_draft = open_lesson_route(&ctx, ctx.catalog_locator().unwrap(), |_| {
+            std::future::ready(Ok(
+                Url::parse("https://acme.udemy.com/course/draft/11/").unwrap()
+            ))
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(wrong_draft.code(), "WINDOWING");
+
+        touch_course_last_accessed(&state.db, 10, "acc-player", 1_750_000_000, Some(&open.1))
+            .unwrap();
+        let refreshed = load_lecture_mount_context(&state.db, 1000).unwrap();
+        assert_eq!(refreshed.course_path.as_deref(), Some("rust-systems"));
+        assert_eq!(refreshed.last_position_sec, 45);
+
+        for (final_url, code) in [
+            ("https://acme.udemy.com/course/rust-systems/", "WINDOWING"),
+            (
+                "https://acme.udemy.com/course/rust-systems/learn/lecture/999",
+                "WINDOWING",
+            ),
+            (
+                "https://other.udemy.com/course/rust-systems/learn/lecture/72",
+                "SESSION_OR_CLOUDFLARE_CHALLENGE",
+            ),
+            (
+                "https://acme.udemy.com/join/passwordless-auth/",
+                "SESSION_OR_CLOUDFLARE_CHALLENGE",
+            ),
+        ] {
+            let mut requested = Vec::new();
+            let err = open_lesson_route(&refreshed, refreshed.catalog_locator().unwrap(), |url| {
+                requested.push(url);
+                std::future::ready(Ok(Url::parse(final_url).unwrap()))
+            })
+            .await
+            .unwrap_err();
+            assert_eq!(err.code(), code);
+            assert_eq!(requested.len(), 1);
+            assert_eq!(requested[0].path(), "/course/rust-systems/learn/lecture/72");
+        }
+
+        let mut redirects = [
+            (
+                "/course/rust-systems/learn/lecture/72",
+                "https://acme.udemy.com/course/rust-revised/",
+            ),
+            (
+                "/course/rust-revised/learn/lecture/72",
+                "https://acme.udemy.com/course/rust-revised/learn/lecture/72",
+            ),
+        ]
+        .into_iter();
+        let renamed = open_lesson_route(&refreshed, refreshed.catalog_locator().unwrap(), |url| {
+            let (path, result) = redirects.next().unwrap();
+            assert_eq!(url.path(), path);
+            std::future::ready(Ok(Url::parse(result).unwrap()))
+        })
+        .await
+        .unwrap();
+        assert_eq!(renamed.1, "rust-revised");
+        assert!(redirects.next().is_none());
+
         let last_accessed: Option<i64> = state
             .db
             .with_conn(|conn| {
@@ -1215,26 +1533,50 @@ mod tests {
     }
 
     #[test]
-    fn active_player_state_visibility_ignores_show_unless_engine_a_is_active() {
-        let mut player = ActivePlayerState::default();
+    fn pending_and_overlapping_overlay_intent_survives_engine_a_remounts() {
+        let player = RwLock::new(ActivePlayerState::default());
+        let mut actions = Vec::new();
+        let mut set_native = |visible| {
+            actions.push(visible);
+            Ok(visible)
+        };
 
-        assert_eq!(player.apply_visibility(true), ChildVisibilityAction::NoOp);
-        assert!(!player.engine_a_visible);
-        assert_eq!(player.apply_visibility(false), ChildVisibilityAction::Hide);
-        assert!(!player.engine_a_visible);
+        player.write().unwrap().overlay_blocked = true;
+        reconcile_visibility(&player, &mut set_native).unwrap();
+        player.write().unwrap().mounted = Some(sample_mounted_lecture(PlaybackEngine::EngineA));
+        reconcile_visibility(&player, &mut set_native).unwrap();
+        // An overlapping overlay closes, but the aggregate intent remains blocked.
+        player.write().unwrap().overlay_blocked = true;
+        reconcile_visibility(&player, &mut set_native).unwrap();
+        player.write().unwrap().overlay_blocked = false;
+        reconcile_visibility(&player, &mut set_native).unwrap();
 
-        player.mounted = Some(sample_mounted_lecture(PlaybackEngine::EngineA));
-        assert_eq!(player.apply_visibility(false), ChildVisibilityAction::Hide);
-        assert!(!player.engine_a_visible);
-        assert_eq!(player.apply_visibility(true), ChildVisibilityAction::Show);
-        assert!(player.engine_a_visible);
+        player.write().unwrap().mounted = Some(sample_mounted_lecture(PlaybackEngine::EngineB));
+        reconcile_visibility(&player, &mut set_native).unwrap();
+        assert_eq!(actions, [true, false]);
+        assert!(!player.read().unwrap().engine_a_visible);
+    }
 
-        player.mounted = Some(sample_mounted_lecture(PlaybackEngine::EngineB));
-        player.engine_a_visible = false;
-        assert_eq!(player.apply_visibility(true), ChildVisibilityAction::NoOp);
-        assert!(!player.engine_a_visible);
-        assert_eq!(player.apply_visibility(false), ChildVisibilityAction::Hide);
-        assert!(!player.engine_a_visible);
+    #[test]
+    fn native_visibility_converges_if_overlay_opens_mid_mount_and_reuse_is_scoped() {
+        let player = RwLock::new(ActivePlayerState {
+            mounted: Some(sample_mounted_lecture(PlaybackEngine::EngineA)),
+            engine_a_owner: Some("owner-a".into()),
+            ..Default::default()
+        });
+        assert!(player.read().unwrap().can_reuse_engine_a("owner-a"));
+        assert!(!player.read().unwrap().can_reuse_engine_a("owner-b"));
+        let mut actions = Vec::new();
+        reconcile_visibility(&player, |visible| {
+            actions.push(visible);
+            if visible {
+                player.write().unwrap().overlay_blocked = true;
+            }
+            Ok(visible)
+        })
+        .unwrap();
+        assert_eq!(actions, [true, false]);
+        assert!(!player.read().unwrap().engine_a_visible);
     }
 
     #[test]

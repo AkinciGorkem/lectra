@@ -20,6 +20,9 @@ pub enum AppError {
     #[error("session expired or Cloudflare challenge required: {0}")]
     SessionOrCloudflareChallenge(String),
 
+    #[error("sync error: {0}")]
+    Sync(String),
+
     #[error("portal resolution failed: {0}")]
     PortalResolutionFailed(String),
 
@@ -71,6 +74,7 @@ impl AppError {
             Self::Serialization(_) => "SERIALIZATION",
             Self::Keyring(_) => "KEYRING",
             Self::SessionOrCloudflareChallenge(_) => "SESSION_OR_CLOUDFLARE_CHALLENGE",
+            Self::Sync(_) => "SYNC",
             Self::PortalResolutionFailed(_) => "PORTAL_RESOLUTION_FAILED",
             Self::DrmProtectedLiveOnly { .. } => "DRM_PROTECTED_LIVE_ONLY",
             Self::DrmBlackFrameDetected => "DRM_BLACK_FRAME_DETECTED",
