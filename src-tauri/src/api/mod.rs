@@ -20,7 +20,11 @@ use crate::state::AppState;
 use payload::{decode_page, CoursePages, CurriculumPages, Cursor};
 use persistence::{persist_synced_courses, persist_synced_curriculum};
 
-pub const DIRECT_HTTP_USER_AGENT: &str = "Lectra/0.1.0 (+https://github.com/AkinciGorkem/lectra)";
+pub const DIRECT_HTTP_USER_AGENT: &str = concat!(
+    "Lectra/",
+    env!("CARGO_PKG_VERSION"),
+    " (+https://github.com/AkinciGorkem/lectra)"
+);
 
 const SUBSCRIBED_PATH: &str = "/api-2.0/users/me/subscribed-courses/";
 const ENROLLMENTS_PATH: &str = "/api-2.0/users/me/subscription-course-enrollments/";

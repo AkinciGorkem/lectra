@@ -301,7 +301,10 @@ fn validate_same_portal_url_rejects_cross_origin_and_accepts_relative_paths() {
 fn direct_http_user_agent_excludes_browser_and_blacklisted_mobile_tokens() {
     assert_eq!(
         DIRECT_HTTP_USER_AGENT,
-        "Lectra/0.1.0 (+https://github.com/AkinciGorkem/lectra)"
+        format!(
+            "Lectra/{} (+https://github.com/AkinciGorkem/lectra)",
+            env!("CARGO_PKG_VERSION")
+        )
     );
     assert!(DIRECT_HTTP_USER_AGENT.starts_with("Lectra/"));
 

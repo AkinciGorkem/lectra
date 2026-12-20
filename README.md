@@ -34,7 +34,7 @@ Native child WebView2 `HWND`s paint above HTML DOM layers on Windows. Lectra man
 
 ## Subsystem highlights
 
-- **Cloudflare TLS bridge and portal resolution.** Account metadata and curriculum sync execute through an authenticated WebView2 `fetch` bridge (`src-tauri/capabilities/sync-bridge.json`) so API requests use Chromium and Edge TLS and `cf_clearance` state. Background file downloads use a separate `reqwest` client with the `Lectra/0.1.0` user agent. Portal subdomains (`www`, enterprise SSO tenant, or `gale`) resolve strictly from `access_token` and `dj_session_id` cookie domains while excluding `trk`, `analytics`, `events`, and `pixel`. Missing `results` payloads or challenge pages raise `AppError::SessionOrCloudflareChallenge`.
+- **Cloudflare TLS bridge and portal resolution.** Account metadata and curriculum sync execute through an authenticated WebView2 `fetch` bridge (`src-tauri/capabilities/sync-bridge.json`) so API requests use Chromium and Edge TLS and `cf_clearance` state. Background file downloads use a separate `reqwest` client with the `Lectra/<version>` user agent. Portal subdomains (`www`, enterprise SSO tenant, or `gale`) resolve strictly from `access_token` and `dj_session_id` cookie domains while excluding `trk`, `analytics`, `events`, and `pixel`. Missing `results` payloads or challenge pages raise `AppError::SessionOrCloudflareChallenge`.
 - **Downloader, Course Vault, and HEVC transcoding.** Resumable Tokio download queue with section range parsing (`1, 3-5`), token-bucket KB/s throttling, a configurable `01:00` to `06:00` night window scheduler, WinRT `NetworkInformation` metered-connection auto-pause, missing-files auditing, atomic archive directory relocation, optional 1 MiB chunked AES-256-GCM + Argon2id (`LECTRA_V1`) Course Vault encryption, and hardware-accelerated HEVC transcoding (`hevc_nvenc`, `hevc_qsv`, `hevc_amf`, or `libx265` fallback).
 - **Subtitles, anchored notes, Obsidian sync, OCR, and Anki.** VTT and SRT parser ordering cues by `start_ms` with technical glossary repair, two-point linear waveform drift sync, transcript-anchored Markdown notes with trigram and Levenshtein fuzzy timestamp realignment across lecture edits, bidirectional Obsidian vault sync using `notify-debouncer-full` (350 ms) with SHA-256 self-write deduplication, offline code frame OCR via WinRT `Windows::Media::Ocr::OcrEngine` with pure-Rust `ocrs` fallback, and Anki `.tsv` and `.apkg` deck export.
 - **Hybrid semantic search, Whisper ASR, and analytics.** Pure-Rust `Model2Vec` static embedding reader (`LM2V` binary format with subword projection fallback) storing L2 unit-normalized vectors in `subtitle_cues.embedding_blob` fused via Reciprocal Rank Fusion (`k = 60`) with SQLite `FTS5` (`unicode61 remove_diacritics 2`). Includes optional `whisper-cli` offline transcription, second-accurate study session logging, a titlebar Pomodoro timer, and CV/portfolio Markdown export.
@@ -130,7 +130,7 @@ pnpm build
 pnpm tauri build --bundles nsis
 ```
 
-The installer (`Lectra_0.1.0_x64-setup.exe`) writes to `src-tauri/target/release/bundle/nsis/` with `installMode: "currentUser"` and `AppUserModelID` set to `dev.lectra.app`.
+The installer (`Lectra_<version>_x64-setup.exe`) writes to `src-tauri/target/release/bundle/nsis/` with `installMode: "currentUser"` and `AppUserModelID` set to `dev.lectra.app`.
 
 ## Security and contributing
 

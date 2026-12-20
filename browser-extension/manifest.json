@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Lectra Companion",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "author": "AkinciGorkem",
   "homepage_url": "https://github.com/AkinciGorkem/lectra",
   "description": "Pair with your local Lectra workspace over 127.0.0.1:47720 for one-click course and lecture handoff.",
