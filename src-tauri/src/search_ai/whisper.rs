@@ -119,15 +119,28 @@ pub fn parse_whisper_progress_percent(line: &str) -> Option<u8> {
 pub fn resolve_whisper_model_path(
     data_dir: &Path,
     model_size: WhisperModelSize,
+    whisper_path: &Path,
 ) -> AppResult<PathBuf> {
     let filename = model_size.ggml_filename();
-    let model_path = data_dir.join("models").join("whisper").join(filename);
+    let model_in = |dir: &Path| dir.join("models").join("whisper").join(filename);
+    let model_path = model_in(data_dir);
     if model_path.is_file() {
         return Ok(model_path);
     }
 
+    if model_size == WhisperModelSize::Base {
+        if let Some(bundled_model) = whisper_path
+            .parent()
+            .map(model_in)
+            .filter(|path| path.is_file())
+        {
+            return Ok(bundled_model);
+        }
+    }
+
     Err(AppError::SidecarMissing(format!(
-        "Whisper model '{filename}' not found. Download '{filename}' and place it at {}",
+        "Whisper model '{filename}' not found. Download it from \
+         https://huggingface.co/ggerganov/whisper.cpp/resolve/main/{filename} and place it at {}",
         model_path.display()
     )))
 }
@@ -574,7 +587,7 @@ where
     let video_path = load_whisper_target(&state.db, lecture_id)?;
     let ffmpeg_path = sidecars::resolve_sidecar_path(SidecarKind::Ffmpeg, resource_dir)?;
     let whisper_path = sidecars::resolve_sidecar_path(SidecarKind::WhisperCli, resource_dir)?;
-    let model_path = resolve_whisper_model_path(&state.data_dir, model_size)?;
+    let model_path = resolve_whisper_model_path(&state.data_dir, model_size, &whisper_path)?;
     let cancel = state.tokens.child_token();
 
     let paths = WhisperPaths {
@@ -689,7 +702,7 @@ mod tests {
     }
 
     #[test]
-    fn model_size_filenames_and_resolution_work_as_expected() {
+    fn model_size_filenames_and_serialization_work_as_expected() {
         assert_eq!(WhisperModelSize::Tiny.ggml_filename(), "ggml-tiny.bin");
         assert_eq!(WhisperModelSize::Base.ggml_filename(), "ggml-base.bin");
         assert_eq!(WhisperModelSize::Small.ggml_filename(), "ggml-small.bin");
@@ -699,21 +712,60 @@ mod tests {
         assert_eq!(serialized, "\"small\"");
         let deserialized: WhisperModelSize = serde_json::from_str("\"medium\"").unwrap();
         assert_eq!(deserialized, WhisperModelSize::Medium);
+    }
 
-        let temp_dir = TempDirGuard::create("whisper-model-test").unwrap();
-        let err = resolve_whisper_model_path(temp_dir.path(), WhisperModelSize::Base).unwrap_err();
-        assert!(
-            matches!(&err, AppError::SidecarMissing(msg) if msg.contains("ggml-base.bin")),
-            "expected SidecarMissing mentioning ggml-base.bin, got {err:?}"
-        );
+    #[test]
+    fn base_model_falls_back_to_runtime_and_prefers_the_app_data_copy() {
+        let temp_dir = TempDirGuard::create("whisper-base-model").unwrap();
+        let data_dir = temp_dir.path().join("app-data");
+        let runtime_dir = temp_dir.path().join("whisper");
+        let cli_path = runtime_dir.join("whisper-cli.exe");
 
-        let model_dir = temp_dir.path().join("models").join("whisper");
-        fs::create_dir_all(&model_dir).unwrap();
-        let expected_path = model_dir.join("ggml-base.bin");
-        fs::write(&expected_path, b"ggml-stub").unwrap();
+        let bundled_dir = runtime_dir.join("models").join("whisper");
+        fs::create_dir_all(&bundled_dir).unwrap();
+        let bundled_base = bundled_dir.join("ggml-base.bin");
+        fs::write(&bundled_base, b"ggml-stub").unwrap();
 
-        let resolved = resolve_whisper_model_path(temp_dir.path(), WhisperModelSize::Base).unwrap();
-        assert_eq!(resolved, expected_path);
+        let resolve_base =
+            || resolve_whisper_model_path(&data_dir, WhisperModelSize::Base, &cli_path).unwrap();
+        assert_eq!(resolve_base(), bundled_base);
+
+        let manual_dir = data_dir.join("models").join("whisper");
+        fs::create_dir_all(&manual_dir).unwrap();
+        let manual_base = manual_dir.join("ggml-base.bin");
+        fs::write(&manual_base, b"ggml-stub").unwrap();
+
+        assert_eq!(resolve_base(), manual_base);
+    }
+
+    #[test]
+    fn missing_models_report_the_requested_file_destination_and_official_source() {
+        let temp_dir = TempDirGuard::create("whisper-missing-model").unwrap();
+        let data_dir = temp_dir.path().join("app-data");
+        let runtime_dir = temp_dir.path().join("whisper");
+        let cli_path = runtime_dir.join("whisper-cli.exe");
+        let bundled_dir = runtime_dir.join("models").join("whisper");
+        fs::create_dir_all(&bundled_dir).unwrap();
+        fs::write(bundled_dir.join("ggml-small.bin"), b"ggml-stub").unwrap();
+
+        for (size, filename) in [
+            (WhisperModelSize::Base, "ggml-base.bin"),
+            (WhisperModelSize::Small, "ggml-small.bin"),
+        ] {
+            let expected_path = data_dir.join("models").join("whisper").join(filename);
+            let expected_url =
+                format!("https://huggingface.co/ggerganov/whisper.cpp/resolve/main/{filename}");
+            let err = resolve_whisper_model_path(&data_dir, size, &cli_path).unwrap_err();
+            assert!(
+                matches!(
+                    &err,
+                    AppError::SidecarMissing(msg)
+                        if msg.contains(&expected_url)
+                            && msg.contains(expected_path.to_string_lossy().as_ref())
+                ),
+                "{err:?}"
+            );
+        }
     }
 
     #[tokio::test]

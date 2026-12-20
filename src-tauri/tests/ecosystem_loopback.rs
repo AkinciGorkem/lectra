@@ -11,9 +11,9 @@ use lectra_lib::library::CourseSummaryDto;
 use lectra_lib::notes_obsidian::{save_anchored_note_in_db, NoteDto, NoteInputDto, NoteType};
 use lectra_lib::search_ai::{index_lecture_cue_embeddings, SearchResultDto};
 use lectra_lib::state::AppState;
-use reqwest::{Client, Method, StatusCode};
+use reqwest::{Client, Method, StatusCode, Url};
 use rusqlite::params;
-use serde::de::DeserializeOwned;
+use serde::{de::DeserializeOwned, Deserialize};
 use serde_json::{json, Value};
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, oneshot};
@@ -183,9 +183,13 @@ async fn unauthenticated_and_wrong_token_requests_return_401() {
             let body: Value = resp.json().await.unwrap();
             assert_eq!(body["error"], "unauthorized");
         }
+        assert_eq!(
+            server.handoff_rx.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty),
+            "unauthorized handoff must not emit an event"
+        );
     }
 
-    assert!(server.handoff_rx.try_recv().is_err());
     server.shutdown().await;
 }
 
@@ -308,63 +312,80 @@ async fn pairing_token_rotation_immediately_invalidates_previous_token() {
 }
 
 #[tokio::test]
-async fn authenticated_handoff_accepts_valid_udemy_url_and_rejects_trk_or_foreign_hosts() {
-    let mut server = LoopbackTestServer::start("handoff").await;
-    let token = server.app_state.current_pairing_token().unwrap();
-
-    let valid_url = "https://www.udemy.com/course/rust-systems/learn/lecture/42";
-    let ok_resp = server
-        .client
-        .post(server.url("/api/v1/handoff"))
-        .header(PAIRING_HEADER_NAME, &token)
-        .json(&json!({
-            "url": valid_url,
-            "title": "Ownership and Borrowing"
-        }))
-        .send()
-        .await
-        .unwrap();
-
-    assert_eq!(ok_resp.status(), StatusCode::OK);
-    let ok_body: HandoffResponse = ok_resp.json().await.unwrap();
-    assert!(ok_body.accepted);
-    assert_eq!(ok_body.course_slug.as_deref(), Some("rust-systems"));
-    assert_eq!(ok_body.lecture_id, Some(42));
-
-    let received = server
-        .handoff_rx
-        .try_recv()
-        .expect("expected handoff payload on channel");
-    assert_eq!(received.url, valid_url);
-    assert_eq!(received.title.as_deref(), Some("Ownership and Borrowing"));
-    assert_eq!(received.course_slug.as_deref(), Some("rust-systems"));
-    assert_eq!(received.lecture_id, Some(42));
-
-    for rejected_url in [
-        "https://trk.udemy.com/course/x",
-        "https://example.com/course/x",
-    ] {
-        let resp = server
-            .client
-            .post(server.url("/api/v1/handoff"))
-            .header(PAIRING_HEADER_NAME, &token)
-            .json(&json!({ "url": rejected_url }))
-            .send()
-            .await
-            .unwrap();
-
-        assert_eq!(
-            resp.status(),
-            StatusCode::BAD_REQUEST,
-            "expected 400 Bad Request for {rejected_url}"
-        );
-        let body: HandoffResponse = resp.json().await.unwrap();
-        assert!(!body.accepted);
-        assert_eq!(body.course_slug, None);
-        assert_eq!(body.lecture_id, None);
+async fn authenticated_handoff_matches_shared_url_cases() {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct HandoffCase {
+        url: String,
+        course_slug: Option<String>,
+        lecture_id: Option<i64>,
     }
 
-    assert!(server.handoff_rx.try_recv().is_err());
+    let cases: Vec<HandoffCase> =
+        serde_json::from_str(include_str!("handoff-urls.json")).expect("parse handoff URL cases");
+    assert!(!cases.is_empty(), "handoff URL fixture must contain cases");
+
+    let mut server = LoopbackTestServer::start("handoff").await;
+    let token = server.app_state.current_pairing_token().unwrap();
+    let endpoint = server.url("/api/v1/handoff");
+    let title = "Ownership and Borrowing";
+
+    for HandoffCase {
+        url,
+        course_slug,
+        lecture_id,
+    } in cases
+    {
+        let resp = server
+            .client
+            .post(&endpoint)
+            .header(PAIRING_HEADER_NAME, &token)
+            .json(&json!({ "url": url, "title": title }))
+            .send()
+            .await
+            .unwrap_or_else(|err| panic!("POST handoff for {url:?}: {err}"));
+
+        let accepted = course_slug.is_some();
+        let expected_status = if accepted {
+            StatusCode::OK
+        } else {
+            StatusCode::BAD_REQUEST
+        };
+        assert_eq!(resp.status(), expected_status, "status for {url:?}");
+
+        let body: HandoffResponse = resp
+            .json()
+            .await
+            .unwrap_or_else(|err| panic!("decode handoff response for {url:?}: {err}"));
+        assert_eq!(body.accepted, accepted, "acceptance for {url:?}");
+        assert_eq!(body.course_slug, course_slug, "course for {url:?}");
+        assert_eq!(body.lecture_id, lecture_id, "lecture for {url:?}");
+
+        if accepted {
+            let event = server
+                .handoff_rx
+                .try_recv()
+                .unwrap_or_else(|err| panic!("expected one handoff event for {url:?}: {err}"));
+            let normalized_url = Url::parse(url.trim()).expect("parse accepted fixture URL");
+            assert_eq!(event.url, normalized_url.as_str(), "event URL for {url:?}");
+            assert_eq!(event.title.as_deref(), Some(title), "title for {url:?}");
+            assert_eq!(
+                event.course_slug, body.course_slug,
+                "event course for {url:?}"
+            );
+            assert_eq!(
+                event.lecture_id, body.lecture_id,
+                "event lecture for {url:?}"
+            );
+        }
+
+        assert_eq!(
+            server.handoff_rx.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty),
+            "unexpected extra handoff event for {url:?}"
+        );
+    }
+
     server.shutdown().await;
 }
 

@@ -1,11 +1,11 @@
+import "./course-url.js";
+
 const LECTRA_BASE_URL = "http://127.0.0.1:47720";
 const PAIRING_HEADER = "X-Lectra-Pairing-Token";
 const STORAGE_KEY = "lectra_pairing_token";
 const REQUEST_TIMEOUT_MS = 4000;
 
-const BLOCKED_UDEMY_SUBDOMAINS = new Set(["trk", "analytics", "events", "pixel"]);
 const HEX_TOKEN_PATTERN = /^[0-9a-fA-F]+$/;
-const DNS_LABEL_PATTERN = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
 
 function normalizePairingToken(rawToken) {
   if (typeof rawToken !== "string") {
@@ -22,40 +22,10 @@ function validateCourseUrl(rawUrl) {
   if (typeof rawUrl !== "string" || !rawUrl.trim()) {
     return { ok: false, error: "Course URL is required." };
   }
-
-  let parsed;
-  try {
-    parsed = new URL(rawUrl.trim());
-  } catch {
-    return { ok: false, error: "Invalid course URL." };
-  }
-
-  if (parsed.protocol !== "https:") {
-    return { ok: false, error: "Only https:// Udemy course URLs are permitted." };
-  }
-
-  if (parsed.username || parsed.password) {
-    return { ok: false, error: "Course URL must not contain embedded credentials." };
-  }
-
-  const host = parsed.hostname.toLowerCase();
-  if (host !== "udemy.com") {
-    if (!host.endsWith(".udemy.com")) {
-      return { ok: false, error: `Host '${host}' is not a Udemy domain.` };
-    }
-    const subdomain = host.slice(0, -".udemy.com".length);
-    if (BLOCKED_UDEMY_SUBDOMAINS.has(subdomain) || !DNS_LABEL_PATTERN.test(subdomain)) {
-      return { ok: false, error: `Host '${host}' is not an allowed Udemy portal.` };
-    }
-  }
-
-  const segments = parsed.pathname.split("/").filter(Boolean);
-  const courseIdx = segments.findIndex((segment) => segment.toLowerCase() === "course");
-  if (courseIdx === -1 || !segments[courseIdx + 1]) {
-    return { ok: false, error: "URL must point to a Udemy course page." };
-  }
-
-  return { ok: true, url: parsed.toString() };
+  const parsed = globalThis.lectraParseCourseUrl(rawUrl);
+  return parsed
+    ? { ok: true, url: parsed.url }
+    : { ok: false, error: "Invalid course URL. Enter an HTTPS Udemy course URL without credentials or a custom port." };
 }
 
 async function readStoredToken() {

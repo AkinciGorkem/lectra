@@ -68,37 +68,60 @@ const fn current_target_triple() -> &'static str {
 }
 
 pub fn resolve_sidecar_path(kind: SidecarKind, resource_dir: Option<&Path>) -> AppResult<PathBuf> {
+    let exe_path = std::env::current_exe().ok();
+    let dev_binaries = Path::new(env!("CARGO_MANIFEST_DIR")).join("binaries");
+
+    resolve_sidecar_path_in(
+        kind,
+        exe_path.as_deref().and_then(Path::parent),
+        resource_dir,
+        &dev_binaries,
+        cfg!(debug_assertions),
+    )
+}
+
+fn existing_file(path: PathBuf) -> Option<PathBuf> {
+    path.is_file().then_some(path)
+}
+
+fn resolve_sidecar_path_in(
+    kind: SidecarKind,
+    exe_dir: Option<&Path>,
+    resource_dir: Option<&Path>,
+    dev_binaries: &Path,
+    debug_build: bool,
+) -> AppResult<PathBuf> {
     let bundled = kind.bundled_filename();
-    let triple = kind.target_triple_filename();
-
-    let mut candidates = Vec::new();
-
-    if let Ok(exe_path) = std::env::current_exe() {
-        if let Some(exe_dir) = exe_path.parent() {
-            candidates.push(exe_dir.join(&bundled));
-            candidates.push(exe_dir.join(&triple));
+    if kind == SidecarKind::WhisperCli {
+        if let Some(path) = resource_dir
+            .into_iter()
+            .chain(debug_build.then_some(dev_binaries))
+            .find_map(|dir| existing_file(dir.join("whisper").join(&bundled)))
+        {
+            return Ok(path);
         }
     }
 
-    if let Some(res_dir) = resource_dir {
-        candidates.push(res_dir.join(&bundled));
-        candidates.push(res_dir.join(&triple));
-        candidates.push(res_dir.join("binaries").join(&bundled));
-        candidates.push(res_dir.join("binaries").join(&triple));
-    }
+    let triple = kind.target_triple_filename();
+    let find_in_dir =
+        |dir: &Path| existing_file(dir.join(&bundled)).or_else(|| existing_file(dir.join(&triple)));
 
-    let dev_binaries = Path::new(env!("CARGO_MANIFEST_DIR")).join("binaries");
-    candidates.push(dev_binaries.join(&triple));
-
-    candidates
+    exe_dir
         .into_iter()
-        .find(|candidate| candidate.is_file())
+        .chain(resource_dir)
+        .find_map(find_in_dir)
+        .or_else(|| resource_dir.and_then(|dir| find_in_dir(&dir.join("binaries"))))
+        .or_else(|| existing_file(dev_binaries.join(&triple)))
         .ok_or_else(|| {
-            AppError::SidecarMissing(format!(
-                "{} ({})",
-                kind.binary_base_name(),
-                kind.target_triple_filename()
-            ))
+            let message = if kind == SidecarKind::WhisperCli {
+                format!(
+                    "{bundled} not found. Run scripts/ensure-sidecars.ps1 with -IncludeWhisper \
+                     or install a Whisper-enabled package"
+                )
+            } else {
+                format!("{} ({triple})", kind.binary_base_name())
+            };
+            AppError::SidecarMissing(message)
         })
 }
 
@@ -180,21 +203,70 @@ mod tests {
     }
 
     #[test]
-    fn resolve_sidecar_path_returns_sidecar_missing_for_nonexistent_resource_dir() {
+    fn missing_whisper_cli_explains_how_to_install_it() {
         let nonexistent = std::env::temp_dir().join(format!("lectra-missing-{}", Uuid::new_v4()));
 
-        let err = resolve_sidecar_path(SidecarKind::WhisperCli, Some(&nonexistent)).unwrap_err();
-        assert!(matches!(err, AppError::SidecarMissing(_)));
+        let err = resolve_sidecar_path_in(SidecarKind::WhisperCli, None, None, &nonexistent, true)
+            .unwrap_err();
+        assert!(matches!(
+            &err,
+            AppError::SidecarMissing(message)
+                if message.contains("-IncludeWhisper") && message.contains("Whisper-enabled package")
+        ));
         assert_eq!(err.code(), "SIDECAR_MISSING");
     }
 
     #[test]
-    fn resolve_sidecar_path_finds_binary_in_custom_resource_dir() {
+    fn whisper_prefers_packaged_then_debug_runtime_over_legacy_binary() {
+        let dir = temp_test_dir("whisper-runtime");
+        let resources = dir.join("resources");
+        let binaries = dir.join("binaries");
+        fs::create_dir_all(resources.join("whisper")).unwrap();
+        fs::create_dir_all(binaries.join("whisper")).unwrap();
+
+        let kind = SidecarKind::WhisperCli;
+        let bundled = kind.bundled_filename();
+        let packaged_cli = resources.join("whisper").join(&bundled);
+        let debug_cli = binaries.join("whisper").join(&bundled);
+        let legacy_cli = dir.join(&bundled);
+        let dev_triple_cli = binaries.join(kind.target_triple_filename());
+        for path in [&packaged_cli, &debug_cli, &legacy_cli, &dev_triple_cli] {
+            fs::write(path, b"stub").unwrap();
+        }
+
+        let resolve = |debug| {
+            resolve_sidecar_path_in(kind, Some(&dir), Some(&resources), &binaries, debug).unwrap()
+        };
+        assert_eq!(resolve(false), packaged_cli);
+        assert_eq!(resolve(true), packaged_cli);
+        fs::remove_file(packaged_cli).unwrap();
+
+        assert_eq!(resolve(true), debug_cli);
+        assert_eq!(resolve(false), legacy_cli);
+        fs::remove_file(debug_cli).unwrap();
+
+        assert_eq!(resolve(true), legacy_cli);
+        fs::remove_file(legacy_cli).unwrap();
+
+        assert_eq!(resolve(true), dev_triple_cli);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ordinary_sidecars_use_the_existing_resource_layout() {
         let dir = temp_test_dir("res-dir");
-        let expected_path = dir.join(SidecarKind::WhisperCli.bundled_filename());
+        let runtime_dir = dir.join("whisper");
+        fs::create_dir(&runtime_dir).unwrap();
+
+        let kind = SidecarKind::Ffmpeg;
+        let bundled = kind.bundled_filename();
+        let expected_path = dir.join(&bundled);
+        fs::write(runtime_dir.join(bundled), b"stub").unwrap();
         fs::write(&expected_path, b"stub").unwrap();
 
-        let resolved = resolve_sidecar_path(SidecarKind::WhisperCli, Some(&dir)).unwrap();
+        let resolved =
+            resolve_sidecar_path_in(kind, None, Some(&dir), &dir.join("binaries"), true).unwrap();
         assert_eq!(resolved, expected_path);
 
         let _ = fs::remove_dir_all(&dir);

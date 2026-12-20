@@ -12,21 +12,11 @@
   }
 
   function extractPageContext() {
-    const url = window.location.href;
-    const segments = window.location.pathname.split("/").filter(Boolean);
-    const courseIdx = segments.findIndex((segment) => segment.toLowerCase() === "course");
-    const courseSlug = courseIdx !== -1 && segments[courseIdx + 1] ? segments[courseIdx + 1] : null;
-
-    const lectureMatch = window.location.pathname.match(/\/learn\/lecture\/(\d+)/i);
-    const parsedLectureId = lectureMatch ? Number.parseInt(lectureMatch[1], 10) : null;
-    const lectureId = Number.isInteger(parsedLectureId) && parsedLectureId > 0 ? parsedLectureId : null;
-
+    const parsed = globalThis.lectraParseCourseUrl(window.location.href);
     return {
-      url,
+      ...(parsed ?? { url: window.location.href, courseSlug: null, lectureId: null }),
       title: extractCourseTitle(),
-      courseSlug,
-      lectureId,
-      isCoursePage: Boolean(courseSlug),
+      isCoursePage: parsed !== null,
     };
   }
 

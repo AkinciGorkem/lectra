@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { isTauri } from '@tauri-apps/api/core';
-	import { emit, emitTo, listen, type UnlistenFn } from '@tauri-apps/api/event';
+	import { emit, emitTo, type UnlistenFn } from '@tauri-apps/api/event';
+	import { getCurrentWebview } from '@tauri-apps/api/webview';
 	import { tick, untrack } from 'svelte';
 	import AnalyticsPanel from '../lib/components/analytics/AnalyticsPanel.svelte';
 	import CommandPalette from '../lib/components/command-palette/CommandPalette.svelte';
@@ -108,6 +109,10 @@
 	): CourseSummaryDto | null {
 		if (!slug) {
 			return null;
+		}
+		if (slug.startsWith('draft/')) {
+			const id = slug.slice('draft/'.length);
+			return courses.find((course) => course.account_id === accountId && String(course.id) === id) ?? null;
 		}
 		const normalized = slugifyTitle(slug);
 		if (!normalized) {
@@ -302,7 +307,7 @@
 		const unlisteners: UnlistenFn[] = [];
 
 		function registerListener<T>(eventName: string, handler: (payload: T) => void): void {
-			void listen<T>(eventName, (event) => {
+			void getCurrentWebview().listen<T>(eventName, (event) => {
 				if (active) {
 					handler(event.payload);
 				}

@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { convertFileSrc, isTauri } from '@tauri-apps/api/core';
-	import { emitTo, listen, type UnlistenFn } from '@tauri-apps/api/event';
+	import { emitTo, type UnlistenFn } from '@tauri-apps/api/event';
+	import { getCurrentWebview } from '@tauri-apps/api/webview';
 	import {
 		Lock,
 		LockOpen,
@@ -162,7 +163,7 @@
 		const unlisteners: UnlistenFn[] = [];
 
 		function register<T>(eventName: string, handler: (payload: T) => void): void {
-			void listen<T>(eventName, (event) => {
+			void getCurrentWebview().listen<T>(eventName, (event) => {
 				if (active) {
 					handler(event.payload);
 				}

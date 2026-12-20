@@ -41,13 +41,17 @@ jobs:
       - name: Provision SHA-256 verified sidecars
         run: pwsh -NoProfile -File scripts/ensure-sidecars.ps1
 
-      - name: Frontend typecheck and build
+      - name: Frontend checks and tests
         run: |
+          $PSNativeCommandUseErrorActionPreference = $true
           pnpm check
           pnpm build
+          pnpm exec vitest run
+          node --test scripts/handoff-check.mjs
 
       - name: Rust fmt, clippy, and unit tests
         run: |
+          $PSNativeCommandUseErrorActionPreference = $true
           cargo fmt --manifest-path src-tauri/Cargo.toml --check
           cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
           cargo test --manifest-path src-tauri/Cargo.toml

@@ -24,9 +24,11 @@
   "content_scripts": [
     {
       "matches": [
-        "https://*.udemy.com/course/*"
+        "https://*.udemy.com/course/*",
+        "https://*.udemy.com/*/course/*"
       ],
       "js": [
+        "course-url.js",
         "content.js"
       ],
       "run_at": "document_idle"

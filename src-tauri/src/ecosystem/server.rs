@@ -17,6 +17,7 @@ use tower_http::cors::{Any, CorsLayer};
 use url::Url;
 
 use crate::analytics;
+use crate::api::course_route::locale;
 use crate::db::Database;
 use crate::error::{AppError, AppResult};
 use crate::library::{self, CourseFilterDto};
@@ -201,6 +202,12 @@ pub fn parse_udemy_course_url(raw: &str) -> AppResult<ParsedHandoffUrl> {
         ));
     }
 
+    if parsed.port().is_some() {
+        return Err(AppError::InvalidInput(
+            "URL must use the default HTTPS port".into(),
+        ));
+    }
+
     let host = parsed
         .host_str()
         .map(str::to_ascii_lowercase)
@@ -217,28 +224,62 @@ pub fn parse_udemy_course_url(raw: &str) -> AppResult<ParsedHandoffUrl> {
         }
     }
 
-    let segments: Vec<&str> = parsed
-        .path_segments()
-        .map(|parts| parts.filter(|seg| !seg.is_empty()).collect())
-        .unwrap_or_default();
+    let invalid_course = || AppError::InvalidInput("URL must point to a Udemy course page".into());
+    let mut parts = parsed.path_segments().ok_or_else(invalid_course)?;
+    let root = parts.next().ok_or_else(invalid_course)?;
+    let marker = if locale(root) {
+        parts.next().ok_or_else(invalid_course)?
+    } else {
+        root
+    };
+    if !marker.eq_ignore_ascii_case("course") {
+        return Err(invalid_course());
+    }
+    let key = parts
+        .next()
+        .filter(|key| {
+            !key.is_empty()
+                && !key.as_bytes().windows(3).any(|part| {
+                    part.eq_ignore_ascii_case(b"%2f") || part.eq_ignore_ascii_case(b"%5c")
+                })
+        })
+        .ok_or_else(invalid_course)?;
+    let course_slug = if key.eq_ignore_ascii_case("draft") {
+        let id = parts
+            .next()
+            .and_then(positive_decimal)
+            .ok_or_else(invalid_course)?;
+        format!("draft/{id}")
+    } else {
+        key.to_owned()
+    };
 
-    let course_slug = segments
-        .windows(2)
-        .find(|pair| pair[0].eq_ignore_ascii_case("course"))
-        .map(|pair| pair[1].to_string());
-
-    let lecture_id = segments
-        .windows(2)
-        .find(|pair| pair[0].eq_ignore_ascii_case("lecture"))
-        .and_then(|pair| pair[1].parse::<i64>().ok())
-        .filter(|&id| id > 0);
+    let lecture_id = match (parts.next(), parts.next(), parts.next()) {
+        (Some(learn), Some(lecture), Some(id))
+            if learn.eq_ignore_ascii_case("learn")
+                && lecture.eq_ignore_ascii_case("lecture")
+                && matches!(parts.next(), None | Some(""))
+                && parts.next().is_none() =>
+        {
+            positive_decimal(id)
+                .and_then(|id| id.parse().ok())
+                .filter(|id| *id <= 9_007_199_254_740_991)
+        }
+        _ => None,
+    };
 
     Ok(ParsedHandoffUrl {
         normalized_url: parsed.to_string(),
         host,
-        course_slug,
+        course_slug: Some(course_slug),
         lecture_id,
     })
+}
+
+fn positive_decimal(raw: &str) -> Option<&str> {
+    let canonical = raw.trim_start_matches('0');
+    (!canonical.is_empty() && canonical.bytes().all(|byte| byte.is_ascii_digit()))
+        .then_some(canonical)
 }
 
 #[must_use]
@@ -709,6 +750,33 @@ mod tests {
             "secret-token-123",
             "secret-token-123"
         ));
+    }
+
+    #[test]
+    fn handoff_url_contract_matches_companion() {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Case {
+            url: String,
+            course_slug: Option<String>,
+            lecture_id: Option<i64>,
+        }
+        let cases: Vec<Case> =
+            serde_json::from_str(include_str!("../../tests/handoff-urls.json")).unwrap();
+        for case in cases {
+            let actual = parse_udemy_course_url(&case.url);
+            if case.course_slug.is_none() {
+                assert!(
+                    matches!(actual, Err(AppError::InvalidInput(_))),
+                    "{}",
+                    case.url
+                );
+            } else {
+                let parsed = actual.unwrap_or_else(|err| panic!("{}: {err}", case.url));
+                assert_eq!(parsed.course_slug, case.course_slug, "{}", case.url);
+                assert_eq!(parsed.lecture_id, case.lecture_id, "{}", case.url);
+            }
+        }
     }
 
     #[test]

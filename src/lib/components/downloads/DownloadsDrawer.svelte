@@ -74,7 +74,7 @@
 	let activeTab = $state<DrawerTab>('queue');
 
 	let enqueueCourseId = $state('');
-	let enqueueAccountId = $state('');
+	let enqueueAccountOverride = $state('');
 	let enqueueSectionRange = $state('');
 	let enqueueResolution = $state<720 | 1080>(1080);
 	let enqueueSubtitles = $state(true);
@@ -121,13 +121,6 @@
 		draftNightEndHour = loaded.night_end_hour;
 		draftPauseOnMetered = loaded.pause_on_metered;
 		draftArchiveDir = loaded.archive_dir;
-	});
-
-	$effect(() => {
-		const activeAccount = accountsStore.activeAccountId;
-		if (activeAccount && enqueueAccountId.trim().length === 0) {
-			enqueueAccountId = activeAccount;
-		}
 	});
 
 	onDestroy(() => {
@@ -181,7 +174,7 @@
 			return;
 		}
 
-		const resolvedAccountId = (enqueueAccountId.trim() || accountsStore.activeAccountId || '').trim();
+		const resolvedAccountId = enqueueAccountOverride.trim() || accountsStore.activeAccountId;
 		if (!resolvedAccountId) {
 			enqueueValidationError = 'Connect or specify an Account ID before enqueuing.';
 			return;
@@ -719,9 +712,8 @@
 									</label>
 									<input
 										id="enqueue-course-id"
-										type="number"
-										min="1"
-										step="1"
+										type="text"
+										inputmode="numeric"
 										bind:value={enqueueCourseId}
 										placeholder="e.g. 1565838"
 										class="h-8 w-full rounded-[6px] border border-[var(--border-strong)] bg-[#202020] px-2.5 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent-primary)] focus:outline-none"
@@ -746,13 +738,13 @@
 							<div class="grid grid-cols-2 gap-2.5">
 								<div class="space-y-1">
 									<label for="enqueue-account-id" class="block text-[11px] font-medium text-[var(--text-secondary)]">
-										Account ID
+										Account ID (defaults to active)
 									</label>
 									<input
 										id="enqueue-account-id"
 										type="text"
-										bind:value={enqueueAccountId}
-										placeholder={accountsStore.activeAccountId ?? 'Active account ID'}
+										bind:value={enqueueAccountOverride}
+										placeholder={accountsStore.activeAccountId ?? 'Enter an Account ID'}
 										autocomplete="off"
 										class="h-8 w-full rounded-[6px] border border-[var(--border-strong)] bg-[#202020] px-2.5 font-mono text-[11px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent-primary)] focus:outline-none"
 									/>
@@ -1006,9 +998,8 @@
 									</label>
 									<input
 										id="audit-course-id"
-										type="number"
-										min="1"
-										step="1"
+										type="text"
+										inputmode="numeric"
 										bind:value={auditCourseId}
 										placeholder="All courses"
 										class="h-8 w-full rounded-[6px] border border-[var(--border-strong)] bg-[#202020] px-2.5 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent-primary)] focus:outline-none"
@@ -1090,9 +1081,8 @@
 								</label>
 								<input
 									id="vault-course-id"
-									type="number"
-									min="1"
-									step="1"
+									type="text"
+									inputmode="numeric"
 									bind:value={vaultCourseId}
 									placeholder="e.g. 1565838"
 									class="h-8 w-full rounded-[6px] border border-[var(--border-strong)] bg-[#202020] px-2.5 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent-primary)] focus:outline-none"

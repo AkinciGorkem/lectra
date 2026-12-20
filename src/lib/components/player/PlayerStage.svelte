@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { convertFileSrc, isTauri } from '@tauri-apps/api/core';
-	import { listen, type UnlistenFn } from '@tauri-apps/api/event';
+	import type { UnlistenFn } from '@tauri-apps/api/event';
+	import { getCurrentWebview } from '@tauri-apps/api/webview';
 	import { HardDrive, MonitorPlay, ShieldCheck, TriangleAlert, X } from 'lucide-svelte';
 	import { PLAYER_CONTROL_EVENT } from '../../ipc';
 	import { overlayStore } from '../../state/overlay.svelte';
@@ -196,7 +197,7 @@
 		let disposed = false;
 		let unlisten: UnlistenFn | null = null;
 
-		void listen<PlayerAction>(PLAYER_CONTROL_EVENT, (event) => {
+		void getCurrentWebview().listen<PlayerAction>(PLAYER_CONTROL_EVENT, (event) => {
 			if (!disposed) {
 				applyPlayerAction(event.payload);
 			}

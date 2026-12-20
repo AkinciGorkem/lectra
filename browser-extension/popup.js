@@ -1,6 +1,4 @@
 (() => {
-  const BLOCKED_UDEMY_SUBDOMAINS = new Set(["trk", "analytics", "events", "pixel"]);
-  const DNS_LABEL_PATTERN = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
   const EMPTY_PAGE_CONTEXT = Object.freeze({
     url: null,
     title: null,
@@ -52,53 +50,13 @@
   }
 
   function parseCourseUrlFallback(rawUrl, rawTitle) {
-    if (typeof rawUrl !== "string") {
-      return { ...EMPTY_PAGE_CONTEXT };
-    }
-
-    let parsed;
-    try {
-      parsed = new URL(rawUrl);
-    } catch {
-      return { ...EMPTY_PAGE_CONTEXT };
-    }
-
-    if (parsed.protocol !== "https:" || parsed.username || parsed.password) {
-      return { ...EMPTY_PAGE_CONTEXT };
-    }
-
-    const host = parsed.hostname.toLowerCase();
-    if (host !== "udemy.com") {
-      if (!host.endsWith(".udemy.com")) {
-        return { ...EMPTY_PAGE_CONTEXT };
-      }
-      const subdomain = host.slice(0, -".udemy.com".length);
-      if (BLOCKED_UDEMY_SUBDOMAINS.has(subdomain) || !DNS_LABEL_PATTERN.test(subdomain)) {
-        return { ...EMPTY_PAGE_CONTEXT };
-      }
-    }
-
-    const segments = parsed.pathname.split("/").filter(Boolean);
-    const courseIdx = segments.findIndex((segment) => segment.toLowerCase() === "course");
-    const courseSlug = courseIdx !== -1 && segments[courseIdx + 1] ? segments[courseIdx + 1] : null;
-    if (!courseSlug) {
-      return { ...EMPTY_PAGE_CONTEXT };
-    }
-
-    const lectureMatch = parsed.pathname.match(/\/learn\/lecture\/(\d+)/i);
-    const parsedLectureId = lectureMatch ? Number.parseInt(lectureMatch[1], 10) : null;
-    const lectureId = Number.isInteger(parsedLectureId) && parsedLectureId > 0 ? parsedLectureId : null;
+    const parsed = globalThis.lectraParseCourseUrl(rawUrl);
+    if (!parsed) return { ...EMPTY_PAGE_CONTEXT };
 
     const raw = typeof rawTitle === "string" ? rawTitle.trim() : "";
     const cleaned = raw.replace(/\s*[|\-]\s*Udemy(?:\s+Business)?$/i, "").trim();
 
-    return {
-      url: parsed.toString(),
-      title: cleaned || raw || courseSlug,
-      courseSlug,
-      lectureId,
-      isCoursePage: true,
-    };
+    return { ...parsed, title: cleaned || raw || parsed.courseSlug, isCoursePage: true };
   }
 
   function renderConnectionState() {
@@ -193,16 +151,8 @@
         const response = await chrome.tabs.sendMessage(activeTab.id, {
           type: "GET_PAGE_CONTEXT",
         });
-        if (response?.isCoursePage && response.url) {
-          pageContext = {
-            url: response.url,
-            title: response.title || fallback.title,
-            courseSlug: response.courseSlug || fallback.courseSlug,
-            lectureId: response.lectureId ?? fallback.lectureId,
-            isCoursePage: true,
-          };
-          renderPageContext();
-          return;
+        if (globalThis.lectraParseCourseUrl(response?.url)?.url === fallback.url && response.title) {
+          fallback.title = response.title;
         }
       } catch {
         // Content script may not be attached to tabs opened prior to extension load.

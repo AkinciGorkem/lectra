@@ -13,8 +13,15 @@ Add-Type -AssemblyName System.IO.Compression.FileSystem
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
 $binariesDir = Join-Path $repoRoot 'src-tauri\binaries'
-if (-not (Test-Path -LiteralPath $binariesDir)) {
-    New-Item -ItemType Directory -Path $binariesDir -Force | Out-Null
+
+$script:WhisperRuntime = @{
+    Revision    = 'b5907'
+    ArchiveName = 'whisper-bin-x64.zip'
+    ArchiveHash = 'ecca07b277d943e9b9f4712856a144b857271a6b333104e511e1988e80db582b'
+    ModelPath   = 'models/whisper/ggml-base.bin'
+    ModelUri    = 'https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.bin'
+    ModelLength = 147951465
+    ModelHash   = '60ed5bc3dd14eea856493d334349b405782ddcaf0028d4b5df4088345fba2efe'
 }
 
 $script:GitHubHeaders = @{
@@ -104,7 +111,9 @@ function Invoke-DownloadFile {
 }
 
 function New-TempWorkDir {
-    $dir = Join-Path ([System.IO.Path]::GetTempPath()) ("lectra-sidecars-" + [System.Guid]::NewGuid().ToString('N'))
+    param([string]$Parent = [System.IO.Path]::GetTempPath())
+
+    $dir = Join-Path $Parent ("lectra-sidecars-" + [System.Guid]::NewGuid().ToString('N'))
     New-Item -ItemType Directory -Path $dir -Force | Out-Null
     return $dir
 }
@@ -200,63 +209,182 @@ function Install-Ffmpeg {
     }
 }
 
-function Install-WhisperCli {
-    $destPath = Join-Path $binariesDir "whisper-cli-$TargetTriple.exe"
-    if (Verify-CachedBinary -Name 'whisper-cli' -BinaryPath $destPath) {
-        return
-    }
+function Assert-WhisperCliStarts {
+    param([Parameter(Mandatory)][string]$RuntimeDir)
 
-    Write-Host '[..] Fetching latest whisper.cpp release metadata...'
-    $release = Invoke-RestMethod -Uri 'https://api.github.com/repos/ggml-org/whisper.cpp/releases/latest' -Headers $script:GitHubHeaders
-    $zipAsset = $release.assets | Where-Object { $_.name -eq 'whisper-bin-x64.zip' } | Select-Object -First 1
-    if (-not $zipAsset) {
-        throw 'whisper.cpp latest release is missing whisper-bin-x64.zip.'
+    $cli = Join-Path $RuntimeDir 'whisper-cli.exe'
+    $PSNativeCommandUseErrorActionPreference = $false
+    & $cli --help *> $null
+    if ($LASTEXITCODE -ne 0) {
+        throw "whisper-cli.exe --help failed (exit $LASTEXITCODE)."
+    }
+}
+
+function Assert-WhisperBaseModelLength {
+    param([Parameter(Mandatory)][string]$ModelFile)
+
+    $model = Get-Item -LiteralPath $ModelFile
+    if ($model.PSIsContainer -or $model.Length -ne $script:WhisperRuntime.ModelLength) {
+        throw "ggml-base.bin must be $($script:WhisperRuntime.ModelLength) bytes."
+    }
+}
+
+function Assert-WhisperRuntime {
+    param([Parameter(Mandatory)][string]$RuntimeDir)
+
+    $pin = $script:WhisperRuntime
+    $manifest = Get-Content -LiteralPath (Join-Path $RuntimeDir 'manifest.json') -Raw | ConvertFrom-Json -AsHashtable
+    if ($manifest -isnot [System.Collections.IDictionary] -or
+        $manifest['revision'] -cne $pin.Revision -or $manifest['archiveSha256'] -cne $pin.ArchiveHash) {
+        throw "Whisper manifest does not match the pinned $($pin.Revision) archive."
+    }
+    $files = $manifest['files']
+    if ($files -isnot [System.Collections.IDictionary] -or
+        -not $files.Contains('whisper-cli.exe') -or $files[$pin.ModelPath] -cne $pin.ModelHash) {
+        throw 'Whisper manifest is missing the CLI or pinned Base model.'
+    }
+    Assert-WhisperBaseModelLength -ModelFile (Join-Path $RuntimeDir $pin.ModelPath)
+
+    $fileCount = 0
+    $dllCount = 0
+    foreach ($path in [System.IO.Directory]::EnumerateFiles($RuntimeDir, '*', 'AllDirectories')) {
+        $name = [System.IO.Path]::GetRelativePath($RuntimeDir, $path).Replace('\', '/')
+        if ($name -ceq 'manifest.json') {
+            continue
+        }
+        if ($name -match '^[a-z0-9_.-]+\.dll$') {
+            $dllCount++
+        }
+        elseif ($name -cne 'whisper-cli.exe' -and $name -cne $pin.ModelPath) {
+            throw "Unexpected file in Whisper runtime: $name"
+        }
+
+        $hash = $files[$name]
+        if ($hash -isnot [string] -or $hash -cnotmatch '^[0-9a-f]{64}$') {
+            throw "Whisper manifest has no SHA-256 for $name."
+        }
+        [void](Assert-FileSha256 -FilePath $path -ExpectedHash $hash -Label $name)
+        $fileCount++
+    }
+    if ($fileCount -ne $files.Count -or $dllCount -eq 0) {
+        throw 'Whisper runtime files do not match its manifest.'
+    }
+    Assert-WhisperCliStarts -RuntimeDir $RuntimeDir
+}
+
+function Expand-WhisperRuntime {
+    param(
+        [Parameter(Mandatory)][string]$ArchivePath,
+        [Parameter(Mandatory)][string]$StageDir
+    )
+
+    $pin = $script:WhisperRuntime
+    [void](Assert-FileSha256 -FilePath $ArchivePath -ExpectedHash $pin.ArchiveHash -Label $pin.ArchiveName)
+
+    $archive = [System.IO.Compression.ZipFile]::OpenRead($ArchivePath)
+    try {
+        $cliEntries = @($archive.Entries | Where-Object { $_.FullName -match '(?:^|[/\\])whisper-cli\.exe$' })
+        if ($cliEntries.Count -ne 1 -or ($cliEntries[0].FullName -replace '\\', '/') -ne 'Release/whisper-cli.exe') {
+            throw "Archive '$($pin.ArchiveName)' must contain exactly one Release/whisper-cli.exe."
+        }
+        $dllEntries = @($archive.Entries | Where-Object {
+            ($_.FullName -replace '\\', '/') -match '^Release/[a-z0-9_.-]+\.dll$'
+        })
+        if ($dllEntries.Count -eq 0) {
+            throw "Archive '$($pin.ArchiveName)' does not contain runtime DLLs beside whisper-cli.exe."
+        }
+
+        $files = @{}
+        foreach ($entry in ($cliEntries + $dllEntries)) {
+            $name = ($entry.FullName -split '[/\\]')[-1]
+            if ($files.ContainsKey($name)) {
+                throw "Duplicate Whisper archive filename: $name"
+            }
+            $path = Join-Path $StageDir $name
+            [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $path, $false)
+            $files[$name] = Get-FileSha256Lower -Path $path
+        }
+        return $files
+    }
+    finally {
+        $archive.Dispose()
+    }
+}
+
+function Install-WhisperCli {
+    $pin = $script:WhisperRuntime
+    $destDir = Join-Path $binariesDir 'whisper'
+    if (-not $Force -and (Test-Path -LiteralPath $destDir)) {
+        try {
+            Assert-WhisperRuntime -RuntimeDir $destDir
+            Write-Host "[OK] Whisper $($pin.Revision) runtime and Base model verified"
+            return
+        }
+        catch {
+            Write-Warning "Cached Whisper runtime failed verification; re-downloading: $_"
+        }
     }
 
     $tempDir = New-TempWorkDir
+    $stageDir = $null
     try {
-        $tempZip = Join-Path $tempDir $zipAsset.name
-        $tempExe = Join-Path $tempDir 'whisper-cli.exe'
+        $zip = Join-Path $tempDir $pin.ArchiveName
+        Write-Host "[..] Downloading Whisper $($pin.Revision) $($pin.ArchiveName)..."
+        Invoke-DownloadFile `
+            -Uri "https://github.com/ggml-org/whisper.cpp/releases/download/$($pin.Revision)/$($pin.ArchiveName)" `
+            -OutFile $zip
 
-        Write-Host "[..] Downloading $($zipAsset.name)..."
-        Invoke-DownloadFile -Uri $zipAsset.browser_download_url -OutFile $tempZip
+        $stageDir = New-TempWorkDir -Parent $binariesDir
+        $files = Expand-WhisperRuntime -ArchivePath $zip -StageDir $stageDir
+        $model = Join-Path $stageDir $pin.ModelPath
+        New-Item -ItemType Directory -Path (Split-Path -Parent $model) -Force | Out-Null
+        Write-Host '[..] Downloading Whisper Base model (ggml-base.bin)...'
+        Invoke-DownloadFile -Uri $pin.ModelUri -OutFile $model
+        Assert-WhisperBaseModelLength -ModelFile $model
+        $files[$pin.ModelPath] = Assert-FileSha256 -FilePath $model -ExpectedHash $pin.ModelHash -Label 'ggml-base.bin'
+        @{
+            revision      = $pin.Revision
+            archiveSha256 = $pin.ArchiveHash
+            files         = $files
+        } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $stageDir 'manifest.json') -Encoding utf8
+        Assert-WhisperCliStarts -RuntimeDir $stageDir
 
-        $digestProp = $zipAsset.PSObject.Properties['digest']
-        if ($digestProp -and $digestProp.Value -and ($digestProp.Value -match '^sha256:([0-9a-fA-F]{64})$')) {
-            [void](Assert-FileSha256 -FilePath $tempZip -ExpectedHash $Matches[1] -Label $zipAsset.name)
+        # Both renames stay on the same filesystem; leave the old copy intact until promotion succeeds.
+        $backupDir = "$stageDir.previous"
+        $hadRuntime = Test-Path -LiteralPath $destDir
+        if ($hadRuntime) {
+            [System.IO.Directory]::Move($destDir, $backupDir)
         }
-
-        $archive = [System.IO.Compression.ZipFile]::OpenRead($tempZip)
         try {
-            $entry = $archive.Entries | Where-Object {
-                ($_.FullName -replace '\\', '/') -match '(?i)(?:^|/)whisper-cli\.exe$'
-            } | Select-Object -First 1
-            if (-not $entry) {
-                $entry = $archive.Entries | Where-Object {
-                    ($_.FullName -replace '\\', '/') -match '(?i)(?:^|/)main\.exe$'
-                } | Select-Object -First 1
-            }
-            if (-not $entry) {
-                throw "Archive '$($zipAsset.name)' does not contain whisper-cli.exe or main.exe."
-            }
-            [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $tempExe, $true)
+            [System.IO.Directory]::Move($stageDir, $destDir)
         }
-        finally {
-            $archive.Dispose()
+        catch {
+            if ($hadRuntime) {
+                [System.IO.Directory]::Move($backupDir, $destDir)
+            }
+            throw
         }
-
-        $exeHash = Get-FileSha256Lower -Path $tempExe
-        Move-Item -LiteralPath $tempExe -Destination $destPath -Force
-        Write-Sha256File -Path "$destPath.sha256" -Hash $exeHash
-        Write-Host "[OK] whisper-cli installed (sha256: $exeHash)"
+        if ($hadRuntime) {
+            Remove-Item -LiteralPath $backupDir -Recurse -Force -ErrorAction Continue
+        }
+        Write-Host "[OK] Whisper $($pin.Revision) runtime and Base model installed"
     }
     finally {
+        if ($stageDir -and (Test-Path -LiteralPath $stageDir)) {
+            Remove-Item -LiteralPath $stageDir -Recurse -Force -ErrorAction SilentlyContinue
+        }
         Remove-Item -LiteralPath $tempDir -Recurse -Force -ErrorAction SilentlyContinue
     }
 }
 
-Install-YtDlp
-Install-Ffmpeg
-if ($IncludeWhisper) {
-    Install-WhisperCli
+if ($MyInvocation.InvocationName -ne '.') {
+    if ($IncludeWhisper -and $TargetTriple -ne 'x86_64-pc-windows-msvc') {
+        throw 'Optional Whisper provisioning requires the x86_64-pc-windows-msvc target.'
+    }
+    New-Item -ItemType Directory -Path $binariesDir -Force | Out-Null
+    Install-YtDlp
+    Install-Ffmpeg
+    if ($IncludeWhisper) {
+        Install-WhisperCli
+    }
 }

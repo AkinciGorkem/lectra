@@ -58,7 +58,7 @@ fn valid_slug(slug: &str) -> bool {
     named
 }
 
-fn locale(segment: &str) -> bool {
+pub(crate) fn locale(segment: &str) -> bool {
     let ascii_language =
         |part: &str| part.len() == 2 && part.bytes().all(|c| c.is_ascii_alphabetic());
     ascii_language(segment)

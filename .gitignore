@@ -6,6 +6,7 @@ src-tauri/gen/schemas/
 # Tauri sidecar binaries
 src-tauri/binaries/*.exe
 src-tauri/binaries/*.sha256
+src-tauri/binaries/whisper/
 
 # Node / pnpm / SvelteKit / Vite
 node_modules/
