@@ -547,6 +547,19 @@ pub async fn mount_course_lecture(
             true
         }
         PlaybackEngine::EngineB => {
+            // Archive locations can change between downloads and across restarts.
+            // Grant only the existing video selected from the lecture database.
+            let path = context
+                .local_video_path
+                .as_deref()
+                .map(str::trim)
+                .ok_or_else(|| AppError::NotFound("offline lecture video".to_string()))?;
+            let path = Path::new(path).canonicalize()?;
+            app.asset_protocol_scope()
+                .allow_file(&path)
+                .map_err(|err| {
+                    AppError::Windowing(format!("failed to allow offline video: {err}"))
+                })?;
             unload_engine_a_child(&app);
             false
         }

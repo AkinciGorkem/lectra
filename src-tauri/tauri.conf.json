@@ -24,10 +24,35 @@
       }
     ],
     "security": {
-      "csp": null,
+      "csp": {
+        "default-src": "'self' ipc: http://ipc.localhost",
+        "script-src": "'self'",
+        "style-src": "'self' 'unsafe-inline'",
+        "style-src-attr": "'unsafe-inline'",
+        "media-src": "'self' asset: http://asset.localhost",
+        "img-src": "'self' asset: http://asset.localhost data: https://*.udemycdn.com",
+        "connect-src": "'self' ipc: http://ipc.localhost",
+        "font-src": "'self'",
+        "object-src": "'none'",
+        "frame-src": "'none'",
+        "base-uri": "'none'"
+      },
+      "devCsp": {
+        "default-src": "'self' ipc: http://ipc.localhost",
+        "script-src": "'self' 'unsafe-inline'",
+        "style-src": "'self' 'unsafe-inline'",
+        "style-src-attr": "'unsafe-inline'",
+        "media-src": "'self' asset: http://asset.localhost",
+        "img-src": "'self' asset: http://asset.localhost data: https://*.udemycdn.com",
+        "connect-src": "'self' ipc: http://ipc.localhost ws://localhost:1420",
+        "font-src": "'self'",
+        "object-src": "'none'",
+        "frame-src": "'none'",
+        "base-uri": "'none'"
+      },
       "assetProtocol": {
         "enable": true,
-        "scope": ["**"]
+        "scope": ["$APPDATA/archives/**", "$LOCALDATA/Lectra/archives/**"]
       }
     }
   },
@@ -66,7 +91,7 @@
       "endpoints": [
         "https://github.com/AkinciGorkem/lectra/releases/latest/download/latest.json"
       ],
-      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IENFRUYyRkNDQUIzOERDNjgKUldSbzNEaXJ6Qy92em1va3d6bkxFQ1JXc0tNZzJZK3ZIdVo3MkxJS0NFdHJDanQ5UEJxTEVwMEcK"
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEMzMjA5N0ZGOTU1NkYxOTEKUldTUjhWYVYvNWNndzB6ekpLN1pVNENocVhORVd0ZkdjaDY4cFVMa3dITWVzNUNBTGJqSWtJNkgK"
     }
   }
 }

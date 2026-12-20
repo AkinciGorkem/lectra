@@ -59,6 +59,7 @@ jobs:
         id: release_meta
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
           INPUT_TAG: ${{ inputs.tag }}
         run: |
           $ErrorActionPreference = 'Stop'
@@ -74,6 +75,10 @@ jobs:
           $releaseVersion = $releaseTag.TrimStart('v')
 
           $hasSigningKey = -not [string]::IsNullOrWhiteSpace($env:TAURI_SIGNING_PRIVATE_KEY)
+          $hasSigningPassword = -not [string]::IsNullOrWhiteSpace($env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD)
+          if ($hasSigningKey -ne $hasSigningPassword) {
+            throw 'Configure both TAURI_SIGNING_PRIVATE_KEY and TAURI_SIGNING_PRIVATE_KEY_PASSWORD for signed updater releases.'
+          }
           if ($hasSigningKey) {
             $overridePath = Join-Path $env:RUNNER_TEMP 'tauri-updater.conf.json'
             $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
@@ -111,6 +116,8 @@ jobs:
           args: ${{ steps.release_meta.outputs.tauri_args }}
 
       - name: Package browser extension and generate SHA256SUMS.txt
+        env:
+          INCLUDE_UPDATER_JSON: ${{ steps.release_meta.outputs.include_updater_json }}
         run: |
           $ErrorActionPreference = 'Stop'
           New-Item -ItemType Directory -Path 'dist/release' -Force | Out-Null
@@ -124,6 +131,9 @@ jobs:
             Select-Object -First 1
           if (-not $installer) {
             throw "Built NSIS installer (*-setup.exe) was not found under $nsisDir."
+          }
+          if ($env:INCLUDE_UPDATER_JSON -eq 'true' -and -not (Test-Path -LiteralPath "$($installer.FullName).sig" -PathType Leaf)) {
+            throw 'Signed updater release is missing the NSIS installer signature.'
           }
 
           $filesToHash = [System.Collections.Generic.List[System.IO.FileInfo]]::new()
@@ -154,6 +164,7 @@ jobs:
           GITHUB_REPOSITORY: ${{ github.repository }}
           RELEASE_ID: ${{ steps.tauri_build.outputs.releaseId }}
           RELEASE_UPLOAD_URL: ${{ steps.tauri_build.outputs.releaseUploadUrl }}
+          INCLUDE_UPDATER_JSON: ${{ steps.release_meta.outputs.include_updater_json }}
         run: |
           $ErrorActionPreference = 'Stop'
           if ([string]::IsNullOrWhiteSpace($env:RELEASE_ID) -or [string]::IsNullOrWhiteSpace($env:RELEASE_UPLOAD_URL)) {
@@ -170,6 +181,9 @@ jobs:
 
           $assetsEndpoint = "https://api.github.com/repos/$($env:GITHUB_REPOSITORY)/releases/$($env:RELEASE_ID)/assets?per_page=100"
           $existingAssets = Invoke-RestMethod -Method Get -Uri $assetsEndpoint -Headers $apiHeaders
+          if ($env:INCLUDE_UPDATER_JSON -eq 'true' -and 'latest.json' -notin @($existingAssets.name)) {
+            throw 'Signed updater release is missing latest.json.'
+          }
 
           $assetsToUpload = @(
             @{ Path = 'dist/release/lectra-browser-extension-mv3.zip'; ContentType = 'application/zip' },

@@ -477,7 +477,7 @@ pub fn load_account_secrets(
 }
 
 #[tauri::command]
-pub fn open_login_webview(
+pub async fn open_login_webview(
     app: tauri::AppHandle,
     state: tauri::State<'_, AppState>,
     label: String,
@@ -527,6 +527,12 @@ pub fn open_login_webview(
             // existing WebView2 browser session cookie jar.
             .incognito(true)
             .on_page_load(move |window, payload| {
+                tracing::debug!(
+                    account_id = %account_for_hook.id,
+                    event = ?payload.event(),
+                    host = payload.url().host_str().unwrap_or_default(),
+                    "login webview page load"
+                );
                 if payload.event() != PageLoadEvent::Finished {
                     return;
                 }
@@ -539,97 +545,114 @@ pub fn open_login_webview(
                     return;
                 }
 
-                let raw_cookies = match window.cookies_for_url(page_url.clone()) {
-                    Ok(cookies) => cookies,
-                    Err(err) => {
-                        tracing::warn!(
-                            account_id = %account_for_hook.id,
+                let window = window.clone();
+                let page_url = page_url.clone();
+                let account_for_hook = account_for_hook.clone();
+                let app_handle = app_handle.clone();
+                let db = db.clone();
+                let credentials = Arc::clone(&credentials);
+                let captured = Arc::clone(&captured);
+
+                // WebView2 cookie reads wait for a COM completion callback. Return from
+                // the page-load handler before waiting so the UI thread can dispatch it.
+                drop(tauri::async_runtime::spawn_blocking(move || {
+                    if captured.load(Ordering::Acquire) {
+                        return;
+                    }
+                    let raw_cookies = match window.cookies_for_url(page_url.clone()) {
+                        Ok(cookies) => cookies,
+                        Err(err) => {
+                            tracing::warn!(
+                                account_id = %account_for_hook.id,
+                                error = %err,
+                                "failed to read cookies from login webview"
+                            );
+                            return;
+                        }
+                    };
+
+                    let fallback_domain = page_url.host_str().unwrap_or_default();
+                    let cookie_records: Vec<CookieRecord> = raw_cookies
+                        .into_iter()
+                        .map(|cookie| CookieRecord {
+                            name: cookie.name().to_string(),
+                            value: cookie.value().to_string(),
+                            domain: cookie
+                                .domain()
+                                .map(str::to_string)
+                                .unwrap_or_else(|| fallback_domain.to_string()),
+                            path: cookie.path().map(str::to_string),
+                            secure: cookie.secure().unwrap_or(false),
+                            http_only: cookie.http_only().unwrap_or(false),
+                        })
+                        .collect();
+
+                    let Some(session_cookies) =
+                        extract_authenticated_session_cookies(&cookie_records)
+                    else {
+                        return;
+                    };
+
+                    let resolved_subdomain = match resolve_portal_subdomain(&session_cookies) {
+                        Ok(subdomain) => subdomain,
+                        Err(err) => {
+                            tracing::warn!(
+                                account_id = %account_for_hook.id,
+                                error = %err,
+                                "failed to resolve portal subdomain from captured session cookies"
+                            );
+                            return;
+                        }
+                    };
+
+                    if captured.swap(true, Ordering::AcqRel) {
+                        return;
+                    }
+
+                    let mut updated_account = account_for_hook.clone();
+                    updated_account.portal_subdomain = resolved_subdomain;
+
+                    if let Err(err) = save_account_cookies(
+                        credentials.as_ref(),
+                        &updated_account.keyring_service_key,
+                        session_cookies,
+                    ) {
+                        captured.store(false, Ordering::Release);
+                        tracing::error!(
+                            account_id = %updated_account.id,
                             error = %err,
-                            "failed to read cookies from login webview"
+                            "failed to persist captured session cookies"
                         );
                         return;
                     }
-                };
 
-                let fallback_domain = page_url.host_str().unwrap_or_default();
-                let cookie_records: Vec<CookieRecord> = raw_cookies
-                    .into_iter()
-                    .map(|cookie| CookieRecord {
-                        name: cookie.name().to_string(),
-                        value: cookie.value().to_string(),
-                        domain: cookie
-                            .domain()
-                            .map(str::to_string)
-                            .unwrap_or_else(|| fallback_domain.to_string()),
-                        path: cookie.path().map(str::to_string),
-                        secure: cookie.secure().unwrap_or(false),
-                        http_only: cookie.http_only().unwrap_or(false),
-                    })
-                    .collect();
-
-                let Some(session_cookies) = extract_authenticated_session_cookies(&cookie_records)
-                else {
-                    return;
-                };
-
-                let resolved_subdomain = match resolve_portal_subdomain(&session_cookies) {
-                    Ok(subdomain) => subdomain,
-                    Err(err) => {
-                        tracing::warn!(
-                            account_id = %account_for_hook.id,
+                    if let Err(err) = upsert_account(&db, &updated_account) {
+                        captured.store(false, Ordering::Release);
+                        tracing::error!(
+                            account_id = %updated_account.id,
                             error = %err,
-                            "failed to resolve portal subdomain from captured session cookies"
+                            "failed to update account metadata after authentication"
                         );
                         return;
                     }
-                };
 
-                if captured.swap(true, Ordering::AcqRel) {
-                    return;
-                }
+                    if let Err(err) = app_handle.emit(ACCOUNT_AUTHENTICATED_EVENT, &updated_account)
+                    {
+                        tracing::warn!(
+                            account_id = %updated_account.id,
+                            error = %err,
+                            "failed to emit account-authenticated event"
+                        );
+                    }
 
-                let mut updated_account = account_for_hook.clone();
-                updated_account.portal_subdomain = resolved_subdomain;
-
-                if let Err(err) = save_account_cookies(
-                    credentials.as_ref(),
-                    &updated_account.keyring_service_key,
-                    session_cookies,
-                ) {
-                    captured.store(false, Ordering::Release);
-                    tracing::error!(
-                        account_id = %updated_account.id,
-                        error = %err,
-                        "failed to persist captured session cookies"
-                    );
-                    return;
-                }
-
-                if let Err(err) = upsert_account(&db, &updated_account) {
-                    captured.store(false, Ordering::Release);
-                    tracing::error!(
-                        account_id = %updated_account.id,
-                        error = %err,
-                        "failed to update account metadata after authentication"
-                    );
-                    return;
-                }
-
-                if let Err(err) = app_handle.emit(ACCOUNT_AUTHENTICATED_EVENT, &updated_account) {
-                    tracing::warn!(
-                        account_id = %updated_account.id,
-                        error = %err,
-                        "failed to emit account-authenticated event"
-                    );
-                }
-
-                if let Err(err) = window.close() {
-                    tracing::warn!(
-                        account_id = %updated_account.id,
-                        error = %err,
-                        "failed to close login webview after authentication"
-                    );
-                }
+                    if let Err(err) = window.close() {
+                        tracing::warn!(
+                            account_id = %updated_account.id,
+                            error = %err,
+                            "failed to close login webview after authentication"
+                        );
+                    }
+                }));
             })
             .build();
 
